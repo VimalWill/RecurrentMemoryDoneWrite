@@ -1,0 +1,234 @@
+"""Checks for the LoLCATs GDN-2 hybrid (RecurrentMemory/src/lolcats_gdn2) on tiny random Llamas.
+
+CPU tests use the reference GDN-2 recurrence; the CUDA test compares it with the
+Triton kernel. Needs transformers 4.46 (Liger's pin).
+"""
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "RecurrentMemory" / "src"))
+from transformers import LlamaConfig, LlamaForCausalLM  # noqa: E402
+from transformers.models.llama.modeling_llama import apply_rotary_pos_emb, repeat_kv  # noqa: E402
+
+from lolcats_gdn2 import LolcatsGDN2Config, LolcatsGDN2ForCausalLM, gdn2_reference  # noqa: E402
+from lolcats_gdn2.modeling import GDN2HybridAttention, l2norm  # noqa: E402
+
+TINY = dict(vocab_size=97, hidden_size=64, intermediate_size=128, num_hidden_layers=2, num_attention_heads=4,
+            num_key_value_heads=2, max_position_embeddings=256, rope_theta=500000.0)
+
+
+def tiny_pair(window=8, **extra):
+    torch.manual_seed(0)
+    llama = LlamaForCausalLM(LlamaConfig(**TINY, attn_implementation="eager")).eval()
+    hybrid = LolcatsGDN2ForCausalLM(LolcatsGDN2Config(**TINY, window_size=window, **extra)).eval()
+    missing, unexpected = hybrid.load_state_dict(llama.state_dict(), strict=False)
+    return llama, hybrid, missing, unexpected
+
+
+class ReferenceRecurrence(unittest.TestCase):
+    def test_no_decay_no_erase_is_linear_attention(self):
+        torch.manual_seed(1)
+        q, k = l2norm(torch.randn(2, 9, 3, 4)), l2norm(torch.randn(2, 9, 3, 4))
+        v = torch.randn(2, 9, 3, 5)
+        zeros = torch.zeros_like(q)
+        out = gdn2_reference(q, k, v, zeros, zeros, torch.ones_like(v), 0.5)
+        scores = torch.einsum("bihd,bjhd->bhij", q, k).tril()
+        expected = 0.5 * torch.einsum("bhij,bjhv->bihv", scores, v)
+        torch.testing.assert_close(out, expected)
+
+    def test_full_erase_stores_last_value_for_repeated_key(self):
+        k = l2norm(torch.ones(1, 3, 1, 4))
+        v = torch.tensor([1.0, 5.0, -2.0]).view(1, 3, 1, 1).expand(1, 3, 1, 2).contiguous()
+        out = gdn2_reference(k, k, v, torch.zeros_like(k), torch.ones_like(k), torch.ones_like(v), 1.0)
+        torch.testing.assert_close(out[0, :, 0, 0], torch.tensor([1.0, 5.0, -2.0]), atol=1e-5, rtol=0)
+
+
+class HybridModel(unittest.TestCase):
+    def test_only_gdn2_parameters_are_new(self):
+        _, _, missing, unexpected = tiny_pair()
+        self.assertEqual(unexpected, [])
+        self.assertTrue(missing and all(".gdn2_" in name for name in missing), missing)
+
+    def test_softmax_only_full_window_reproduces_llama(self):
+        llama, hybrid, _, _ = tiny_pair(window=64)
+        for module in hybrid.modules():
+            if isinstance(module, GDN2HybridAttention):
+                module.gdn2_mix.data.fill_(100.0)  # sigmoid -> 1: window softmax only
+        ids = torch.randint(0, 97, (2, 20))
+        with torch.no_grad():
+            torch.testing.assert_close(hybrid(ids).logits, llama(ids).logits, atol=1e-4, rtol=1e-4)
+
+    def test_stage1_targets_are_llama_attention_and_shapes_match(self):
+        llama, hybrid, _, _ = tiny_pair()
+        ids = torch.randint(0, 97, (1, 16))
+        captured = []
+        handle = llama.model.layers[0].self_attn.o_proj.register_forward_pre_hook(
+            lambda module, inputs: captured.append(inputs[0]))
+        with torch.no_grad():
+            llama(ids)
+            attentions = hybrid(ids, output_attentions=True).attentions
+        handle.remove()
+        y_true, y_pred = attentions[0]
+        self.assertEqual(y_true.shape, y_pred.shape)
+        torch.testing.assert_close(y_true.transpose(1, 2).reshape(1, 16, -1), captured[0], atol=1e-5, rtol=1e-5)
+
+    def test_stage1_loss_trains_every_gdn2_parameter_and_nothing_else(self):
+        _, hybrid, _, _ = tiny_pair()
+        hybrid.train()
+        for name, parameter in hybrid.named_parameters():
+            parameter.requires_grad = ".gdn2_" in name
+        attentions = hybrid(torch.randint(0, 97, (2, 24)), output_attentions=True).attentions
+        loss = sum(torch.nn.functional.mse_loss(true, pred) for true, pred in attentions)
+        loss.backward()
+        for name, parameter in hybrid.named_parameters():
+            if ".gdn2_" in name:
+                self.assertIsNotNone(parameter.grad, name)
+                self.assertTrue(torch.isfinite(parameter.grad).all(), name)
+                self.assertGreater(parameter.grad.abs().sum().item(), 0, name)
+            else:
+                self.assertIsNone(parameter.grad, name)
+
+    def test_causal(self):
+        _, hybrid, _, _ = tiny_pair()
+        ids = torch.randint(0, 97, (1, 20))
+        changed = ids.clone()
+        changed[:, 12:] = (changed[:, 12:] + 1) % 97
+        with torch.no_grad():
+            torch.testing.assert_close(hybrid(ids).logits[:, :12], hybrid(changed).logits[:, :12])
+
+    def test_left_padding_matches_unpadded(self):
+        _, hybrid, _, _ = tiny_pair()
+        ids = torch.randint(1, 97, (1, 14))
+        padded = torch.cat([torch.zeros(1, 5, dtype=torch.long), ids], 1)
+        mask = torch.cat([torch.zeros(1, 5, dtype=torch.long), torch.ones(1, 14, dtype=torch.long)], 1)
+        with torch.no_grad():
+            plain = hybrid(ids).logits
+            with_pad = hybrid(padded, attention_mask=mask).logits[:, 5:]
+        torch.testing.assert_close(with_pad, plain, atol=1e-4, rtol=1e-4)
+
+    def test_save_load_round_trip_and_init_of_missing_parameters(self):
+        llama, hybrid, _, _ = tiny_pair()
+        with tempfile.TemporaryDirectory() as directory:
+            llama.save_pretrained(directory)
+            loaded, info = LolcatsGDN2ForCausalLM.from_pretrained(
+                directory, config=LolcatsGDN2Config.from_pretrained(directory), output_loading_info=True)
+            self.assertTrue(all(".gdn2_" in name for name in info["missing_keys"]))
+            for module in loaded.modules():
+                if isinstance(module, GDN2HybridAttention):
+                    self.assertTrue(torch.isfinite(module.gdn2_A_log).all())
+                    self.assertTrue(((module.gdn2_A_log.exp() >= 1 - 1e-4) & (module.gdn2_A_log.exp() <= 16 + 1e-3)).all())
+                    torch.testing.assert_close(module.gdn2_mix, torch.zeros_like(module.gdn2_mix))
+            loaded.save_pretrained(directory + "/hybrid")
+            again = LolcatsGDN2ForCausalLM.from_pretrained(directory + "/hybrid")
+        ids = torch.randint(0, 97, (1, 10))
+        with torch.no_grad():
+            torch.testing.assert_close(again(ids).logits, loaded(ids).logits)
+
+
+class SinkLayout(unittest.TestCase):
+    """use_sinks=True: the paper's Eq. 14 (arXiv 2607.07706)."""
+    SINKS, WINDOW = 3, 4
+
+    def pair(self):
+        return tiny_pair(window=self.WINDOW, use_sinks=True, sink_size=self.SINKS)
+
+    def test_layer_matches_brute_force_eq14(self):
+        _, hybrid, _, _ = self.pair()
+        layer = hybrid.model.layers[0].self_attn
+        length = 15
+        torch.manual_seed(3)
+        hidden = torch.randn(2, length, TINY["hidden_size"])
+        positions = torch.arange(length)[None]
+        cos, sin = layer.rotary_emb(hidden, positions)
+        with torch.no_grad():
+            attentions = layer(hidden, position_ids=positions, position_embeddings=(cos, sin),
+                               output_attentions=True)[1]
+            y_pred = attentions[1]  # [B, H, T, D]
+            heads, dim = layer.num_heads, layer.head_dim
+            q = layer.q_proj(hidden).view(2, length, heads, dim)
+            k = repeat_kv(layer.k_proj(hidden).view(2, length, -1, dim).transpose(1, 2), layer.num_key_value_groups)
+            v = repeat_kv(layer.v_proj(hidden).view(2, length, -1, dim).transpose(1, 2), layer.num_key_value_groups)
+            q_rope, k_rope = apply_rotary_pos_emb(q.transpose(1, 2), k, cos, sin)
+            g, b, w = layer.gates(hidden)
+            q_lin, k_lin, v_lin = l2norm(q), l2norm(k.transpose(1, 2)), v.transpose(1, 2)
+            expected = torch.zeros_like(y_pred)
+            for t in range(length):
+                visible = [j for j in range(t + 1) if j < self.SINKS or j > t - self.WINDOW]
+                logits = torch.einsum("bhd,bhjd->bhj", q_rope[:, :, t], k_rope[:, :, visible]) * dim ** -0.5
+                expected[:, :, t] = torch.einsum("bhj,bhjd->bhd", logits.softmax(-1), v[:, :, visible])
+                last = t - self.WINDOW  # state S_{s : t-W}
+                if last >= self.SINKS:
+                    span = slice(self.SINKS, last + 1)
+                    read = torch.zeros_like(q_lin[:, span])
+                    read[:, -1] = q_lin[:, t]
+                    out = gdn2_reference(read, k_lin[:, span], v_lin[:, span], g[:, span], b[:, span],
+                                         w[:, span], dim ** -0.5)
+                    expected[:, :, t] += out[:, -1]
+        torch.testing.assert_close(y_pred, expected, atol=1e-5, rtol=1e-4)
+
+    def test_no_mix_parameter_and_every_gdn2_parameter_trains(self):
+        _, hybrid, _, _ = self.pair()
+        self.assertFalse(any("gdn2_mix" in name for name, _ in hybrid.named_parameters()))
+        hybrid.train()
+        for name, parameter in hybrid.named_parameters():
+            parameter.requires_grad = ".gdn2_" in name
+        attentions = hybrid(torch.randint(0, 97, (2, 24)), output_attentions=True).attentions
+        sum(torch.nn.functional.mse_loss(true, pred) for true, pred in attentions).backward()
+        for name, parameter in hybrid.named_parameters():
+            if ".gdn2_" in name:
+                self.assertGreater(parameter.grad.abs().sum().item(), 0, name)
+            else:
+                self.assertIsNone(parameter.grad, name)
+
+    def test_causal(self):
+        _, hybrid, _, _ = self.pair()
+        ids = torch.randint(0, 97, (1, 20))
+        changed = ids.clone()
+        changed[:, 12:] = (changed[:, 12:] + 1) % 97
+        with torch.no_grad():
+            torch.testing.assert_close(hybrid(ids).logits[:, :12], hybrid(changed).logits[:, :12])
+
+    def test_left_padding_keeps_first_real_tokens_as_sinks(self):
+        _, hybrid, _, _ = self.pair()
+        ids = torch.randint(1, 97, (1, 14))
+        padded = torch.cat([torch.zeros(1, 5, dtype=torch.long), ids], 1)
+        mask = torch.cat([torch.zeros(1, 5, dtype=torch.long), torch.ones(1, 14, dtype=torch.long)], 1)
+        with torch.no_grad():
+            torch.testing.assert_close(hybrid(padded, attention_mask=mask).logits[:, 5:], hybrid(ids).logits,
+                                       atol=1e-4, rtol=1e-4)
+
+    def test_flag_round_trips_through_save(self):
+        _, hybrid, _, _ = self.pair()
+        with tempfile.TemporaryDirectory() as directory:
+            hybrid.save_pretrained(directory)
+            again = LolcatsGDN2ForCausalLM.from_pretrained(directory)
+        self.assertTrue(again.config.use_sinks)
+        self.assertEqual((again.config.sink_size, again.config.window_size), (self.SINKS, self.WINDOW))
+        ids = torch.randint(0, 97, (1, 12))
+        with torch.no_grad():
+            torch.testing.assert_close(again(ids).logits, hybrid(ids).logits)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs CUDA and the GDN-2 Triton kernel")
+class KernelParity(unittest.TestCase):
+    def test_kernel_matches_reference(self):
+        from LinearAttn.gdn2_ops.chunk_gdn2 import chunk_gdn2
+        torch.manual_seed(2)
+        shape = (2, 200, 4, 128)
+        q, k, v = (torch.randn(shape, device="cuda", dtype=torch.bfloat16) for _ in range(3))
+        g = -torch.rand(shape, device="cuda") * 0.1
+        b, w = (torch.rand(shape, device="cuda", dtype=torch.bfloat16) for _ in range(2))
+        kernel, _ = chunk_gdn2(q=q, k=k, v=v, g=g, b=b, w=w, scale=128 ** -0.5,
+                               use_qk_l2norm_in_kernel=True, use_gate_in_kernel=False)
+        reference = gdn2_reference(l2norm(q.float()), l2norm(k.float()), v, g, b, w, 128 ** -0.5)
+        error = (kernel.float() - reference).norm() / reference.norm()
+        self.assertLess(error.item(), 2e-2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,233 @@
+"""LoLCATs linearization of Llama-3-8B: Hedgehog linear attention (Liger) or GDN-2.
+
+  --attn hedgehog  Liger's LoLCATs model: sliding-window softmax + Hedgehog linear attention
+  --attn gdn2      RecurrentMemory/src/lolcats_gdn2: sliding-window softmax + GDN-2
+
+  stage_1  attention transfer (configs/lolcats_at.yaml): only the new attention
+           parameters train (Hedgehog feature maps, or the gdn2_* gates and mix),
+           matching each layer's softmax attention output with MSE
+  stage_2  LoRA finetune of q/k/v (configs/lolcats_ar.yaml), starting from stage 1
+
+Usage:
+  python train_lolcats.py --attn gdn2 --cfg stage_1 --base /path/to/lolcats_base --output-dir /path/to/out
+  python train_lolcats.py --attn gdn2 --cfg stage_2 --output-dir /path/to/out
+
+GDN-2 layout (--attn gdn2 only):
+  default   softmax over the last 64 tokens, mixed with GDN-2 by a learned per-head weight
+  --sinks   arXiv 2607.07706, Eq. 14: softmax over the first 8 tokens (sinks) and the
+            last 56, plus GDN-2 on the tokens between them, summed. --sink-size and
+            --window change the 8 and 56.
+Each layout gets its own folder: <output-dir>/<variant>/<config name>/, with variant
+gdn2, gdn2-sink8-w56, hedgehog. stage_2 starts from <output-dir>/<variant>/lolcats_at/best
+unless --base is given; pass the same layout flags as in stage 1.
+--base holds the Llama-3-8B weights and tokenizer. For hedgehog its config.json must
+be Liger's checkpoints/lolcats_base/config.json; for gdn2 any Llama config works.
+
+This replaces Liger's training/train.py, which loads the model with LolcatsConfig()
+defaults (Llama-2 sizes) instead of the checkpoint's config, and caches data in
+/root/.cache. Everything else (data, trainers, losses, settings) is Liger's.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+LIGER = ROOT / "third_party" / "Liger"
+STAGES = {"stage_1": "lolcats_at.yaml", "stage_2": "lolcats_ar.yaml"}
+
+
+def load_model(attn: str, base: str, layout: dict | None = None):
+    import torch
+
+    if attn == "gdn2":
+        sys.path.insert(0, str(ROOT / "RecurrentMemory" / "src"))
+        from lolcats_gdn2 import LolcatsGDN2Config, LolcatsGDN2ForCausalLM
+
+        model_config = LolcatsGDN2Config.from_pretrained(base)
+        trained = json.loads(Path(base, "config.json").read_text()).get("model_type") == "lolcats_gdn2"
+        if trained:
+            # A stage-1 hybrid: its layout is fixed, and the flags must agree with it.
+            saved = {name: getattr(model_config, name) for name in layout}
+            relevant = list(layout) if layout["use_sinks"] else ["use_sinks", "window_size"]
+            if any(saved[name] != layout[name] for name in relevant):
+                raise ValueError(f"{base} was trained with {saved}, but the flags ask for {layout}")
+        else:
+            for name, value in layout.items():
+                setattr(model_config, name, value)
+        print(f"GDN-2 layout: use_sinks={model_config.use_sinks}, sink_size={model_config.sink_size}, "
+              f"window={model_config.window_size}")
+        model, info = LolcatsGDN2ForCausalLM.from_pretrained(
+            base, config=model_config, torch_dtype=torch.bfloat16,
+            device_map="cuda", output_loading_info=True)
+        missing = info["missing_keys"]
+        unexpected = [name for name in missing if ".gdn2_" not in name]
+        if unexpected or info["unexpected_keys"]:
+            raise RuntimeError(f"checkpoint does not match the model: missing {unexpected}, "
+                               f"unexpected {info['unexpected_keys']}")
+        if missing:  # starting from plain Llama: give the new parameters GDN-2's initialization
+            model.reset_gdn2_parameters()
+            print(f"initialized {len(missing)} new GDN-2 tensors")
+        return model
+
+    import lolcats  # noqa: F401  registers Liger's LolcatsConfig with AutoModel
+    from transformers import AutoModelForCausalLM
+
+    return AutoModelForCausalLM.from_pretrained(base, torch_dtype=torch.bfloat16, device_map="cuda")
+
+
+def select_trainable(model, attn: str, config):
+    """Liger's parameter selection; stage 1 trains only the new attention parameters."""
+    from peft import LoraConfig, TaskType, get_peft_model
+
+    train = config.train
+    if config.model.name == "lolcats_at":
+        marker = ".gdn2_" if attn == "gdn2" else "feature_map"
+        for name, parameter in model.named_parameters():
+            parameter.requires_grad = marker in name
+        return model
+
+    for name, parameter in model.named_parameters():
+        parameter.requires_grad = bool(
+            (train.get("train_qk") and ("self_attn.q_proj" in name or "self_attn.k_proj" in name))
+            or (train.get("train_v") and "self_attn.v_proj" in name)
+            or (train.get("train_o") and "self_attn.o_proj" in name))
+    targets = []
+    if train.get("train_qk") and train.get("train_qk_lora"):
+        targets += ["self_attn.q_proj", "self_attn.k_proj"]
+    if train.get("train_v") and train.get("train_v_lora"):
+        targets.append("self_attn.v_proj")
+    if train.get("train_o") and train.get("train_o_lora"):
+        targets.append("self_attn.o_proj")
+    if targets:
+        model = get_peft_model(model, peft_config=LoraConfig(task_type=TaskType.CAUSAL_LM, r=8, target_modules=targets))
+    return model
+
+
+def load_data(config, cache_dir: str):
+    """Liger's loader, with its hard-coded /root/.cache replaced by cache_dir."""
+    import training.dataloader as dataloader
+
+    load_dataset, convert = dataloader.load_dataset, dataloader.convert_to_hf_dataset
+    dataloader.load_dataset = lambda **kwargs: load_dataset(**{**kwargs, "cache_dir": cache_dir})
+    dataloader.convert_to_hf_dataset = lambda data, _cache_dir: convert(data, cache_dir)
+    try:
+        return dataloader.load_data(config)
+    finally:
+        dataloader.load_dataset, dataloader.convert_to_hf_dataset = load_dataset, convert
+
+
+def train(config, attn: str, cache_dir: str, layout: dict | None = None) -> None:
+    import torch
+    from transformers import AutoTokenizer, TrainingArguments
+    from training.trainer import DefaultTrainer, FinetuneTrainer
+    from training.utils import count_model_params
+
+    base = config.model.pretrained_model_name_or_path
+    model = select_trainable(load_model(attn, base, layout), attn, config)
+    trainable = count_model_params(model, requires_grad=True)
+    total = count_model_params(model, requires_grad=False)
+    print(f"trainable params {trainable} of {total} ({trainable / total:.4%})")
+    if trainable == 0:
+        raise RuntimeError("no trainable parameters selected")
+
+    tokenizer = AutoTokenizer.from_pretrained(base)
+    tokenizer.pad_token_id = tokenizer.eos_token_id
+    tokenizer.padding_side = "left"
+    loaders = load_data(config, cache_dir)
+
+    parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
+    optimizer = torch.optim.AdamW(parameters, lr=config.train.lr, fused=True)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.1, patience=10, min_lr=1e-5)
+    validate = config.data.val_set_size > 0
+    arguments = TrainingArguments(
+        per_device_train_batch_size=config.data.micro_batch_size,
+        gradient_accumulation_steps=config.data.batch_size // config.data.micro_batch_size,
+        warmup_steps=0, num_train_epochs=config.train.epochs, learning_rate=config.train.lr, bf16=True,
+        max_grad_norm=config.train.max_grad_norm, logging_steps=1, optim=config.train.optim,
+        eval_strategy="steps" if validate else "no", save_strategy="steps",
+        eval_steps=200 if validate else None, save_steps=1000,
+        logging_dir=config.train.output_dir, output_dir=config.train.output_dir, save_total_limit=3,
+        load_best_model_at_end=validate, greater_is_better=False, metric_for_best_model="eval/loss",
+        report_to="none")
+    trainer_class = DefaultTrainer if config.model.name == "lolcats_at" else FinetuneTrainer
+    trainer = trainer_class(model=model, train_loader=loaders["train"], eval_loader=loaders["validation"],
+                            args=arguments, optimizers=(optimizer, scheduler), tokenizer=tokenizer, config=config)
+    best_model = trainer.train()
+    best = Path(trainer.save_path) / "best"
+    best_model.save_pretrained(best)
+    tokenizer.save_pretrained(best)  # stage 2 loads its tokenizer from here
+    print(f"saved {best}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--attn", choices=("hedgehog", "gdn2"), default="hedgehog")
+    parser.add_argument("--cfg", required=True, help="stage_1, stage_2, or a path to a Liger yaml")
+    parser.add_argument("--base", type=Path, help="model to start from (overrides the yaml's placeholder path)")
+    parser.add_argument("--output-dir", type=Path, default=LIGER / "checkpoints",
+                        help="checkpoints go to <output-dir>/<attn>/<config name>/")
+    parser.add_argument("--sinks", action="store_true",
+                        help="gdn2: arXiv 2607.07706 layout (sinks + window under softmax, GDN-2 between, summed)")
+    parser.add_argument("--sink-size", type=int, default=8, help="gdn2 --sinks: number of sink tokens")
+    parser.add_argument("--window", type=int, help="gdn2: softmax window (default 56 with --sinks, else 64)")
+    parser.add_argument("--data-cache", type=Path,
+                        default=Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")) / "datasets")
+    args = parser.parse_args()
+
+    cfg = Path(args.cfg) if args.cfg not in STAGES else LIGER / "configs" / STAGES[args.cfg]
+    if not cfg.is_file():
+        parser.error(f"config not found: {cfg}")
+    layout, variant = None, args.attn
+    if args.attn == "gdn2":
+        window = args.window or (56 if args.sinks else 64)
+        if window < 1 or args.sink_size < 1:
+            parser.error("--window and --sink-size must be positive")
+        layout = {"use_sinks": args.sinks, "sink_size": args.sink_size, "window_size": window}
+        variant = f"gdn2-sink{args.sink_size}-w{window}" if args.sinks else ("gdn2" if window == 64 else f"gdn2-w{window}")
+    elif args.sinks or args.window:
+        parser.error("--sinks and --window apply to --attn gdn2 only")
+    output_dir = args.output_dir.resolve() / variant
+    base = args.base
+    if base is None and args.cfg == "stage_2":
+        base = output_dir / "lolcats_at" / "best"
+    if base is None and args.cfg == "stage_1" and args.attn == "hedgehog":
+        base = LIGER / "checkpoints" / "lolcats_base"
+    if base is None:
+        parser.error("--base is required")
+    base = base.resolve()
+    for required in ("config.json", "tokenizer_config.json"):
+        if not (base / required).is_file():
+            parser.error(f"{base} has no {required}; see the docstring for what --base needs")
+    if not any(base.glob("*.safetensors")) and not any(base.glob("*.bin")):
+        parser.error(f"{base} has no model weights (*.safetensors or *.bin)")
+
+    # Liger imports its packages (training, lolcats) from its own root.
+    os.chdir(LIGER)
+    sys.path.insert(0, str(LIGER))
+    import random
+
+    import numpy as np
+    import torch
+    from omegaconf import OmegaConf
+
+    # Liger's run.set_random_seed(0), without importing run.py (it loads all of Liger's models).
+    os.environ["PYTHONHASHSEED"] = "0"
+    random.seed(0)
+    np.random.seed(0)
+    torch.manual_seed(0)
+    torch.cuda.manual_seed_all(0)
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
+    config = OmegaConf.load(cfg)
+    config.model.pretrained_model_name_or_path = str(base)
+    config.train.output_dir = str(output_dir / cfg.stem)
+    print(f"attention {variant}, config {cfg}\nstarting from {base}\nsaving to {config.train.output_dir}", flush=True)
+    train(config, args.attn, str(args.data_cache), layout)
+
+
+if __name__ == "__main__":
+    main()
