@@ -34,9 +34,19 @@ exactly one path:
           was at t - W, so the window's tokens are not counted twice
   sum     the two branches are added; there is no mix parameter
 
+Evaluation-time ablations (config flags, default off; they change no parameters, so a
+trained checkpoint loads with them, e.g. from_pretrained(path, ablate_gdn2=True)):
+
+  ablate_sinks  the sink tokens leave the softmax and are written to GDN-2 like any
+                other token (sink layout only)
+  ablate_gdn2   the GDN-2 branch's output is dropped: softmax over the sinks (if any)
+                and the window only
+
 New parameters all have names starting with "gdn2_". They are trained in stage 1
 (attention transfer): with output_attentions=True each layer returns
 (y_softmax, y_hybrid) per head before o_proj, and the trainer minimizes their MSE.
+As in LoLCATs, the layer then passes y_softmax (the teacher's output) forward, so each
+layer is trained on the teacher's hidden states; the model's output is the teacher's.
 
 Written for transformers 4.46 (the version Liger pins). Training and full-sequence
 evaluation only: incremental decoding with a cache is not implemented.
@@ -63,7 +73,8 @@ class LolcatsGDN2Config(LlamaConfig):
     model_type = "lolcats_gdn2"
 
     def __init__(self, window_size: int = 64, gate_rank: int | None = None, mix_init: float = 0.0,
-                 allow_neg_eigval: bool = False, use_sinks: bool = False, sink_size: int = 8, **kwargs):
+                 allow_neg_eigval: bool = False, use_sinks: bool = False, sink_size: int = 8,
+                 ablate_sinks: bool = False, ablate_gdn2: bool = False, **kwargs):
         if window_size < 1 or (use_sinks and sink_size < 1):
             raise ValueError("window_size and sink_size must be positive")
         self.window_size = window_size
@@ -72,6 +83,8 @@ class LolcatsGDN2Config(LlamaConfig):
         self.gate_rank = gate_rank  # rank of the gate projections; None means head_dim
         self.mix_init = mix_init  # initial softmax-window share logit; 0 gives 0.5
         self.allow_neg_eigval = allow_neg_eigval  # erase gate in [0, 2] instead of [0, 1]
+        self.ablate_sinks = ablate_sinks  # eval ablation: sinks become ordinary GDN-2 tokens
+        self.ablate_gdn2 = ablate_gdn2  # eval ablation: drop the GDN-2 branch's output
         kwargs.setdefault("attn_implementation", "eager")  # always get a 4-D additive mask
         super().__init__(**kwargs)
 
@@ -131,12 +144,13 @@ def delayed_read(q, delay: int) -> tuple[torch.Tensor, callable]:
     The kernel returns o_j = S_j^T q'_j. With q'_j = q_{j+delay}, shifting o right by
     `delay` gives o_t = S_{t-delay}^T q_t (zero for t < delay). Returns q' and the shift.
     """
+    kept = max(q.shape[1] - delay, 0)  # sequences up to `delay` long read nothing from the state
     shifted = torch.zeros_like(q)
-    shifted[:, : q.shape[1] - delay] = q[:, delay:]
+    shifted[:, :kept] = q[:, delay:]
 
     def unshift(output):
         result = torch.zeros_like(output)
-        result[:, delay:] = output[:, : output.shape[1] - delay]
+        result[:, delay:] = output[:, :kept]
         return result
 
     return shifted, unshift
@@ -238,7 +252,7 @@ class GDN2HybridAttention(nn.Module):
         real = real_tokens(attention_mask, batch, length, hidden_states.device)  # [B, T]
         allowed = window_mask(length, self.window_size, hidden_states.device)  # [T, T]
         written = real
-        if self.config.use_sinks:
+        if self.config.use_sinks and not self.config.ablate_sinks:
             sinks = sink_tokens(real, self.config.sink_size)
             allowed = allowed[None, None] | (sinks[:, None, None, :] & allowed.new_ones(length, length).tril())
             written = real & ~sinks  # sinks reach the output only through softmax
@@ -258,6 +272,8 @@ class GDN2HybridAttention(nn.Module):
             y_linear = unshift(y_linear)
         y_linear = y_linear.transpose(1, 2).float()  # [B, H, T, D]
 
+        if self.config.ablate_gdn2:
+            y_linear = torch.zeros_like(y_linear)
         if self.config.use_sinks:
             y_pred = y_window + y_linear
         else:
@@ -265,13 +281,18 @@ class GDN2HybridAttention(nn.Module):
             y_pred = mix * y_window + (1 - mix) * y_linear
 
         attn_weights = None
+        y_out = y_pred
         if output_attentions:
             with torch.no_grad():
                 causal = torch.ones(length, length, dtype=torch.bool, device=hidden_states.device).tril()
                 y_true = softmax_attention(q_rope, k_rope, v, attention_mask, causal)
             attn_weights = (y_true, y_pred)
+            # Stage 1 (attention transfer), as in LoLCATs' LolcatsAttention: pass the teacher's
+            # output forward so every layer's input and target are the teacher's, not hidden
+            # states the earlier hybrid layers have already changed.
+            y_out = y_true
 
-        output = y_pred.to(hidden_states.dtype).transpose(1, 2).reshape(batch, length, -1)
+        output = y_out.to(hidden_states.dtype).transpose(1, 2).reshape(batch, length, -1)
         return self.o_proj(output), attn_weights, past_key_value
 
 

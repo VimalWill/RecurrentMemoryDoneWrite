@@ -77,6 +77,29 @@ class HybridModel(unittest.TestCase):
         self.assertEqual(y_true.shape, y_pred.shape)
         torch.testing.assert_close(y_true.transpose(1, 2).reshape(1, 16, -1), captured[0], atol=1e-5, rtol=1e-5)
 
+    def test_stage1_passes_teacher_output_forward(self):
+        """As in LoLCATs: with output_attentions=True every layer's target is the teacher's own
+        attention output (not one computed on the hybrid's drifted hidden states), and the
+        model's output is the teacher's."""
+        for extra in ({}, {"use_sinks": True, "sink_size": 2}):
+            llama, hybrid, _, _ = tiny_pair(**extra)
+            ids = torch.randint(0, 97, (2, 24))
+            captured = []
+            handles = [layer.self_attn.o_proj.register_forward_pre_hook(
+                lambda module, inputs: captured.append(inputs[0])) for layer in llama.model.layers]
+            with torch.no_grad():
+                expected = llama(ids).logits
+                outputs = hybrid(ids, output_attentions=True)
+            for handle in handles:
+                handle.remove()
+            self.assertEqual(len(outputs.attentions), TINY["num_hidden_layers"])
+            for layer, (y_true, _) in enumerate(outputs.attentions):
+                torch.testing.assert_close(y_true.transpose(1, 2).reshape(2, 24, -1), captured[layer],
+                                           atol=1e-5, rtol=1e-5, msg=f"layer {layer} {extra}")
+            torch.testing.assert_close(outputs.logits, expected, atol=1e-4, rtol=1e-4)
+            with torch.no_grad():  # without output_attentions the hybrid runs its own attention
+                self.assertFalse(torch.allclose(hybrid(ids).logits, expected, atol=1e-4))
+
     def test_stage1_loss_trains_every_gdn2_parameter_and_nothing_else(self):
         _, hybrid, _, _ = tiny_pair()
         hybrid.train()
@@ -137,10 +160,12 @@ class SinkLayout(unittest.TestCase):
     def pair(self):
         return tiny_pair(window=self.WINDOW, use_sinks=True, sink_size=self.SINKS)
 
-    def test_layer_matches_brute_force_eq14(self):
-        _, hybrid, _, _ = self.pair()
+    def brute_force(self, ablate_sinks=False, ablate_gdn2=False, length=15):
+        """(layer output y_pred, Eq. 14 computed token by token), with the eval ablations."""
+        _, hybrid, _, _ = tiny_pair(window=self.WINDOW, use_sinks=True, sink_size=self.SINKS,
+                                    ablate_sinks=ablate_sinks, ablate_gdn2=ablate_gdn2)
         layer = hybrid.model.layers[0].self_attn
-        length = 15
+        sinks = 0 if ablate_sinks else self.SINKS  # without sinks they are ordinary GDN-2 tokens
         torch.manual_seed(3)
         hidden = torch.randn(2, length, TINY["hidden_size"])
         positions = torch.arange(length)[None]
@@ -158,18 +183,49 @@ class SinkLayout(unittest.TestCase):
             q_lin, k_lin, v_lin = l2norm(q), l2norm(k.transpose(1, 2)), v.transpose(1, 2)
             expected = torch.zeros_like(y_pred)
             for t in range(length):
-                visible = [j for j in range(t + 1) if j < self.SINKS or j > t - self.WINDOW]
+                visible = [j for j in range(t + 1) if j < sinks or j > t - self.WINDOW]
                 logits = torch.einsum("bhd,bhjd->bhj", q_rope[:, :, t], k_rope[:, :, visible]) * dim ** -0.5
                 expected[:, :, t] = torch.einsum("bhj,bhjd->bhd", logits.softmax(-1), v[:, :, visible])
                 last = t - self.WINDOW  # state S_{s : t-W}
-                if last >= self.SINKS:
-                    span = slice(self.SINKS, last + 1)
+                if not ablate_gdn2 and last >= sinks:
+                    span = slice(sinks, last + 1)
                     read = torch.zeros_like(q_lin[:, span])
                     read[:, -1] = q_lin[:, t]
                     out = gdn2_reference(read, k_lin[:, span], v_lin[:, span], g[:, span], b[:, span],
                                          w[:, span], dim ** -0.5)
                     expected[:, :, t] += out[:, -1]
-        torch.testing.assert_close(y_pred, expected, atol=1e-5, rtol=1e-4)
+        return y_pred, expected
+
+    def test_layer_matches_brute_force_eq14(self):
+        torch.testing.assert_close(*self.brute_force(), atol=1e-5, rtol=1e-4)
+
+    def test_sequences_up_to_the_window_long(self):
+        """Shorter than or equal to the window (piqa has 42-token items, W = 56): no GDN-2 read."""
+        for length in (1, self.WINDOW - 1, self.WINDOW, self.WINDOW + 1):
+            for ablate_sinks in (False, True):
+                with self.subTest(length=length, ablate_sinks=ablate_sinks):
+                    torch.testing.assert_close(*self.brute_force(ablate_sinks, length=length), atol=1e-5, rtol=1e-4)
+
+    def test_ablations_match_brute_force(self):
+        for ablate_sinks in (False, True):
+            for ablate_gdn2 in (False, True):
+                with self.subTest(ablate_sinks=ablate_sinks, ablate_gdn2=ablate_gdn2):
+                    torch.testing.assert_close(*self.brute_force(ablate_sinks, ablate_gdn2), atol=1e-5, rtol=1e-4)
+
+    def test_ablation_flags_load_through_from_pretrained(self):
+        """lm-eval passes model_args to from_pretrained; the flags must reach every layer."""
+        _, hybrid, _, _ = self.pair()
+        ids = torch.randint(0, 97, (1, 20))
+        with tempfile.TemporaryDirectory() as directory:
+            hybrid.save_pretrained(directory)
+            plain = LolcatsGDN2ForCausalLM.from_pretrained(directory)
+            ablated = LolcatsGDN2ForCausalLM.from_pretrained(directory, ablate_sinks=True, ablate_gdn2=True)
+        self.assertFalse(plain.config.ablate_sinks or plain.config.ablate_gdn2)
+        self.assertTrue(ablated.config.ablate_sinks and ablated.config.ablate_gdn2)
+        self.assertTrue(all(layer.self_attn.config.ablate_gdn2 for layer in ablated.model.layers))
+        with torch.no_grad():
+            torch.testing.assert_close(plain(ids).logits, hybrid(ids).logits)
+            self.assertFalse(torch.allclose(ablated(ids).logits, hybrid(ids).logits))
 
     def test_no_mix_parameter_and_every_gdn2_parameter_trains(self):
         _, hybrid, _, _ = self.pair()
