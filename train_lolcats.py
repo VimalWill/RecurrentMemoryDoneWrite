@@ -28,13 +28,21 @@ be Liger's checkpoints/lolcats_base/config.json; for the hybrids any Llama confi
 
 This replaces Liger's training/train.py, which loads the model with LolcatsConfig()
 defaults (Llama-2 sizes) instead of the checkpoint's config, and caches data in
-/root/.cache. Everything else (data, trainers, losses, settings) is Liger's.
+/root/.cache. Everything else (data, trainers, losses, settings) is Liger's, except
+three fixes to its trainer that do not change the optimization:
+  - each new best eval saved a full model copy (16 GB for 8B) and never deleted the
+    older ones; only the current best is kept, and there are no periodic saves
+    (they also overwrote the trainer's best path)
+  - every backward ran under torch.autograd.set_detect_anomaly(True), a slow debug mode
+  - load_best_model_at_end discarded the loaded model, so the final model was saved
+    as "best"; the best-eval checkpoint is now moved to <run>/best
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -125,11 +133,29 @@ def load_data(config, cache_dir: str):
         dataloader.load_dataset, dataloader.convert_to_hf_dataset = load_dataset, convert
 
 
-def train(config, attn: str, cache_dir: str, layout: dict | None = None) -> None:
+def keep_best_only(trainer_class):
+    """Liger's trainer, deleting the previous best checkpoint whenever a new best is saved."""
+    class KeepBest(trainer_class):
+        def eval_step(self, model, step=None, **kwargs):
+            previous = self.best_val_checkpoint_path
+            metrics = super().eval_step(model, step=step, **kwargs)
+            if self.best_val_checkpoint_path != previous and previous != self.save_path:
+                shutil.rmtree(previous, ignore_errors=True)
+            return metrics
+    return KeepBest
+
+
+def train(config, attn: str, cache_dir: str, layout: dict | None = None,
+          max_steps: int = -1, eval_steps: int = 200) -> None:
+    import contextlib
+
     import torch
     from transformers import AutoTokenizer, TrainingArguments
     from training.trainer import DefaultTrainer, FinetuneTrainer
     from training.utils import count_model_params
+
+    # Liger's train_step wraps every backward in anomaly detection (debug only, slow).
+    torch.autograd.set_detect_anomaly = lambda *args, **kwargs: contextlib.nullcontext()
 
     base = config.model.pretrained_model_name_or_path
     model = select_trainable(load_model(attn, base, layout), attn, config)
@@ -151,21 +177,30 @@ def train(config, attn: str, cache_dir: str, layout: dict | None = None) -> None
     arguments = TrainingArguments(
         per_device_train_batch_size=config.data.micro_batch_size,
         gradient_accumulation_steps=config.data.batch_size // config.data.micro_batch_size,
-        warmup_steps=0, num_train_epochs=config.train.epochs, learning_rate=config.train.lr, bf16=True,
+        warmup_steps=0, num_train_epochs=config.train.epochs, max_steps=max_steps,
+        learning_rate=config.train.lr, bf16=True,
         max_grad_norm=config.train.max_grad_norm, logging_steps=1, optim=config.train.optim,
         eval_strategy="steps" if validate else "no", save_strategy="steps",
-        eval_steps=200 if validate else None, save_steps=1000,
+        eval_steps=eval_steps if validate else None, save_steps=10**9,  # best-eval saves only
         logging_dir=config.train.output_dir, output_dir=config.train.output_dir, save_total_limit=3,
-        load_best_model_at_end=validate, greater_is_better=False, metric_for_best_model="eval/loss",
+        # Liger's reload of the best checkpoint is broken (it discards the result, and raises
+        # for a PEFT model); train() below moves the best checkpoint to <run>/best instead.
+        load_best_model_at_end=False, greater_is_better=False, metric_for_best_model="eval/loss",
         report_to="none")
-    trainer_class = DefaultTrainer if config.model.name == "lolcats_at" else FinetuneTrainer
+    trainer_class = keep_best_only(DefaultTrainer if config.model.name == "lolcats_at" else FinetuneTrainer)
     trainer = trainer_class(model=model, train_loader=loaders["train"], eval_loader=loaders["validation"],
                             args=arguments, optimizers=(optimizer, scheduler), tokenizer=tokenizer, config=config)
-    best_model = trainer.train()
+    final_model = trainer.train()
     best = Path(trainer.save_path) / "best"
-    best_model.save_pretrained(best)
-    tokenizer.save_pretrained(best)  # stage 2 loads its tokenizer from here
-    print(f"saved {best}")
+    shutil.rmtree(best, ignore_errors=True)
+    source = Path(trainer.best_val_checkpoint_path)
+    if source != Path(trainer.save_path) and source.is_dir():
+        source.rename(best)  # holds the model (or LoRA adapter) and tokenizer of the best eval
+        print(f"best eval loss {trainer.best_val_metric} at step {trainer.best_val_metric_step}: {best}")
+    else:  # no eval ran
+        final_model.save_pretrained(best)
+        tokenizer.save_pretrained(best)  # stage 2 loads its tokenizer from here
+        print(f"no eval checkpoint; saved the final model to {best}")
 
 
 def main() -> None:
@@ -179,6 +214,9 @@ def main() -> None:
                         help="hybrids: arXiv 2607.07706 layout (sinks + window under softmax, linear branch between, summed)")
     parser.add_argument("--sink-size", type=int, default=8, help="hybrids with --sinks: number of sink tokens")
     parser.add_argument("--window", type=int, help="hybrids: softmax window (default 56 with --sinks, else 64)")
+    parser.add_argument("--max-steps", type=int, default=-1,
+                        help="stop after this many optimizer steps (smoke runs); -1 runs the yaml's epochs")
+    parser.add_argument("--eval-steps", type=int, default=200, help="validate every this many optimizer steps")
     parser.add_argument("--data-cache", type=Path,
                         default=Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")) / "datasets")
     args = parser.parse_args()
@@ -232,7 +270,7 @@ def main() -> None:
     config.model.pretrained_model_name_or_path = str(base)
     config.train.output_dir = str(output_dir / cfg.stem)
     print(f"attention {variant}, config {cfg}\nstarting from {base}\nsaving to {config.train.output_dir}", flush=True)
-    train(config, args.attn, str(args.data_cache), layout)
+    train(config, args.attn, str(args.data_cache), layout, args.max_steps, args.eval_steps)
 
 
 if __name__ == "__main__":
