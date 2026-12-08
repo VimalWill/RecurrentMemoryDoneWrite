@@ -30,6 +30,38 @@ def tiny_pair(window=8, **extra):
     return llama, hybrid, missing, unexpected
 
 
+def classic_gdn(q, k, v, g, beta, scale):
+    """Gated DeltaNet as written in its paper: S = a (I - beta k k^T) S + beta k v^T, g = log a [B, T, H]."""
+    state = q.new_zeros(q.shape[0], q.shape[2], q.shape[3], v.shape[3])
+    outputs = []
+    for t in range(q.shape[1]):
+        kt, bt = k[:, t], beta[:, t, :, None]
+        erased = state - bt[..., None] * kt[..., None] * torch.einsum("bhk,bhkv->bhv", kt, state)[..., None, :]
+        state = g[:, t].exp()[..., None, None] * erased + bt[..., None] * kt[..., None] * v[:, t, :, None, :]
+        outputs.append(scale * torch.einsum("bhk,bhkv->bhv", q[:, t], state))
+    return torch.stack(outputs, 1)
+
+
+def classic_gla(q, k, v, g):
+    """GLA: S = Diag(exp g) S + k v^T, o = q^T S, g [B, T, H, K]."""
+    state = q.new_zeros(q.shape[0], q.shape[2], q.shape[3], v.shape[3])
+    outputs = []
+    for t in range(q.shape[1]):
+        state = g[:, t].exp()[..., None] * state + k[:, t, ..., None] * v[:, t, :, None, :]
+        outputs.append(torch.einsum("bhk,bhkv->bhv", q[:, t], state))
+    return torch.stack(outputs, 1)
+
+
+def classic_branch(kind, layer, hidden, q, k, v):
+    """The linear branch from its paper's formula, q, k, v [B, T, H, D] without RoPE."""
+    gates = layer.gates(hidden)
+    if kind == "gla":
+        return classic_gla(q.softmax(-1), k.softmax(-1), v, *gates)
+    if kind == "gdn":
+        return classic_gdn(l2norm(q), l2norm(k), v, *gates, q.shape[-1] ** -0.5)
+    return gdn2_reference(l2norm(q), l2norm(k), v, *gates, q.shape[-1] ** -0.5)
+
+
 class ReferenceRecurrence(unittest.TestCase):
     def test_no_decay_no_erase_is_linear_attention(self):
         torch.manual_seed(1)
@@ -160,10 +192,10 @@ class SinkLayout(unittest.TestCase):
     def pair(self):
         return tiny_pair(window=self.WINDOW, use_sinks=True, sink_size=self.SINKS)
 
-    def brute_force(self, ablate_sinks=False, ablate_gdn2=False, length=15):
+    def brute_force(self, ablate_sinks=False, ablate_gdn2=False, length=15, kind="gdn2"):
         """(layer output y_pred, Eq. 14 computed token by token), with the eval ablations."""
         _, hybrid, _, _ = tiny_pair(window=self.WINDOW, use_sinks=True, sink_size=self.SINKS,
-                                    ablate_sinks=ablate_sinks, ablate_gdn2=ablate_gdn2)
+                                    ablate_sinks=ablate_sinks, ablate_gdn2=ablate_gdn2, linear_attn=kind)
         layer = hybrid.model.layers[0].self_attn
         sinks = 0 if ablate_sinks else self.SINKS  # without sinks they are ordinary GDN-2 tokens
         torch.manual_seed(3)
@@ -179,8 +211,7 @@ class SinkLayout(unittest.TestCase):
             k = repeat_kv(layer.k_proj(hidden).view(2, length, -1, dim).transpose(1, 2), layer.num_key_value_groups)
             v = repeat_kv(layer.v_proj(hidden).view(2, length, -1, dim).transpose(1, 2), layer.num_key_value_groups)
             q_rope, k_rope = apply_rotary_pos_emb(q.transpose(1, 2), k, cos, sin)
-            g, b, w = layer.gates(hidden)
-            q_lin, k_lin, v_lin = l2norm(q), l2norm(k.transpose(1, 2)), v.transpose(1, 2)
+            k_lin, v_lin = k.transpose(1, 2), v.transpose(1, 2)
             expected = torch.zeros_like(y_pred)
             for t in range(length):
                 visible = [j for j in range(t + 1) if j < sinks or j > t - self.WINDOW]
@@ -188,11 +219,12 @@ class SinkLayout(unittest.TestCase):
                 expected[:, :, t] = torch.einsum("bhj,bhjd->bhd", logits.softmax(-1), v[:, :, visible])
                 last = t - self.WINDOW  # state S_{s : t-W}
                 if not ablate_gdn2 and last >= sinks:
-                    span = slice(sinks, last + 1)
-                    read = torch.zeros_like(q_lin[:, span])
-                    read[:, -1] = q_lin[:, t]
-                    out = gdn2_reference(read, k_lin[:, span], v_lin[:, span], g[:, span], b[:, span],
-                                         w[:, span], dim ** -0.5)
+                    # the state written by tokens sinks..t-W, read by q_t: run the branch over
+                    # that span with q_t as the query at its last position
+                    span = list(range(sinks, last + 1))
+                    read = q[:, span].clone()
+                    read[:, -1] = q[:, t]
+                    out = classic_branch(kind, layer, hidden[:, span], read, k_lin[:, span], v_lin[:, span])
                     expected[:, :, t] += out[:, -1]
         return y_pred, expected
 
@@ -270,6 +302,92 @@ class SinkLayout(unittest.TestCase):
             torch.testing.assert_close(again(ids).logits, hybrid(ids).logits)
 
 
+class OtherLinearBranches(unittest.TestCase):
+    """linear_attn = gdn and gla: same hybrid, different linear branch."""
+    KINDS = ("gdn", "gla")
+
+    def test_only_prefixed_parameters_are_new(self):
+        for kind in self.KINDS:
+            with self.subTest(kind=kind):
+                _, hybrid, missing, unexpected = tiny_pair(linear_attn=kind)
+                self.assertEqual(unexpected, [])
+                self.assertTrue(missing and all(f".{kind}_" in name for name in missing), missing)
+                self.assertFalse(any(".gdn2_" in name for name, _ in hybrid.named_parameters()))
+
+    def test_branch_matches_paper_recurrence(self):
+        for kind in self.KINDS:
+            with self.subTest(kind=kind):
+                _, hybrid, _, _ = tiny_pair(linear_attn=kind)
+                layer = hybrid.model.layers[0].self_attn
+                torch.manual_seed(4)
+                hidden = torch.randn(2, 11, TINY["hidden_size"])
+                q, k, v = (torch.randn(2, 11, layer.num_heads, layer.head_dim) for _ in range(3))
+                with torch.no_grad():
+                    out = layer.linear_attention(hidden, q, k, v, torch.ones(2, 11, dtype=torch.bool))
+                    torch.testing.assert_close(out, classic_branch(kind, layer, hidden, q, k, v), atol=1e-5, rtol=1e-4)
+
+    def test_sink_layout_matches_brute_force_eq14(self):
+        sinks = SinkLayout()
+        for kind in self.KINDS:
+            for ablate_sinks in (False, True):
+                with self.subTest(kind=kind, ablate_sinks=ablate_sinks):
+                    torch.testing.assert_close(*sinks.brute_force(ablate_sinks, kind=kind), atol=1e-5, rtol=1e-4)
+
+    def test_stage1_trains_every_new_parameter_and_nothing_else(self):
+        for kind in self.KINDS:
+            for use_sinks in (False, True):
+                with self.subTest(kind=kind, use_sinks=use_sinks):
+                    _, hybrid, _, _ = tiny_pair(linear_attn=kind, use_sinks=use_sinks, sink_size=2, window=4)
+                    hybrid.train()
+                    for name, parameter in hybrid.named_parameters():
+                        parameter.requires_grad = f".{kind}_" in name
+                    attentions = hybrid(torch.randint(0, 97, (2, 24)), output_attentions=True).attentions
+                    sum(torch.nn.functional.mse_loss(true, pred) for true, pred in attentions).backward()
+                    for name, parameter in hybrid.named_parameters():
+                        if f".{kind}_" in name:
+                            self.assertTrue(torch.isfinite(parameter.grad).all(), name)
+                            self.assertGreater(parameter.grad.abs().sum().item(), 0, name)
+                        else:
+                            self.assertIsNone(parameter.grad, name)
+
+    def test_causal_and_left_padding(self):
+        for kind in self.KINDS:
+            for use_sinks in (False, True):
+                with self.subTest(kind=kind, use_sinks=use_sinks):
+                    _, hybrid, _, _ = tiny_pair(linear_attn=kind, use_sinks=use_sinks, sink_size=2, window=4)
+                    ids = torch.randint(1, 97, (1, 20))
+                    changed = ids.clone()
+                    changed[:, 12:] = (changed[:, 12:] + 1) % 97
+                    padded = torch.cat([torch.zeros(1, 5, dtype=torch.long), ids], 1)
+                    mask = torch.cat([torch.zeros(1, 5, dtype=torch.long), torch.ones(1, 20, dtype=torch.long)], 1)
+                    with torch.no_grad():
+                        plain = hybrid(ids).logits
+                        torch.testing.assert_close(hybrid(changed).logits[:, :12], plain[:, :12])
+                        torch.testing.assert_close(hybrid(padded, attention_mask=mask).logits[:, 5:], plain,
+                                                   atol=1e-4, rtol=1e-4)
+
+    def test_kind_round_trips_through_save_and_init(self):
+        for kind in self.KINDS:
+            with self.subTest(kind=kind):
+                llama, hybrid, _, _ = tiny_pair(linear_attn=kind)
+                with tempfile.TemporaryDirectory() as directory:
+                    llama.save_pretrained(directory)
+                    config = LolcatsGDN2Config.from_pretrained(directory, linear_attn=kind)
+                    loaded, info = LolcatsGDN2ForCausalLM.from_pretrained(directory, config=config,
+                                                                          output_loading_info=True)
+                    self.assertTrue(all(f".{kind}_" in name for name in info["missing_keys"]))
+                    loaded.save_pretrained(directory + "/hybrid")
+                    again = LolcatsGDN2ForCausalLM.from_pretrained(directory + "/hybrid")
+                self.assertEqual(again.config.linear_attn, kind)
+                ids = torch.randint(0, 97, (1, 10))
+                with torch.no_grad():
+                    torch.testing.assert_close(again(ids).logits, loaded(ids).logits)
+
+    def test_unknown_kind_is_rejected(self):
+        with self.assertRaises(ValueError):
+            LolcatsGDN2Config(**TINY, linear_attn="mamba")
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA and the GDN-2 Triton kernel")
 class KernelParity(unittest.TestCase):
     def test_kernel_matches_reference(self):
@@ -284,6 +402,25 @@ class KernelParity(unittest.TestCase):
         reference = gdn2_reference(l2norm(q.float()), l2norm(k.float()), v, g, b, w, 128 ** -0.5)
         error = (kernel.float() - reference).norm() / reference.norm()
         self.assertLess(error.item(), 2e-2)
+
+    def test_fla_gdn_and_gla_match_their_recurrences(self):
+        from lolcats_gdn2.modeling import gdn, gla
+        torch.manual_seed(5)
+        shape = (2, 200, 4, 128)
+        q, k, v = (torch.randn(shape, device="cuda", dtype=torch.bfloat16) for _ in range(3))
+        g_head = -torch.rand(shape[:3], device="cuda") * 0.1
+        beta = torch.rand(shape[:3], device="cuda", dtype=torch.bfloat16)
+        g_channel = -torch.rand(shape, device="cuda") * 0.1
+        cases = {
+            "gdn": (gdn(q, k, v, g_head, beta),
+                    classic_gdn(l2norm(q.float()), l2norm(k.float()), v.float(), g_head, beta.float(), 128 ** -0.5)),
+            "gla": (gla(q.float().softmax(-1).to(q.dtype), k.float().softmax(-1).to(k.dtype), v, g_channel),
+                    classic_gla(q.float().softmax(-1), k.float().softmax(-1), v.float(), g_channel)),
+        }
+        for kind, (kernel, reference) in cases.items():
+            with self.subTest(kind=kind):
+                error = (kernel.float() - reference).norm() / reference.norm()
+                self.assertLess(error.item(), 2e-2)
 
 
 if __name__ == "__main__":

@@ -1,9 +1,26 @@
-"""Llama with LoLCATs-style hybrid attention whose linear part is GDN-2.
+"""Llama with LoLCATs-style hybrid attention whose linear part is GDN-2, GDN or GLA.
 
 Each attention layer keeps Llama's q/k/v/o projections and replaces softmax
 attention with
 
-    y = m * SWA_W(q_rope, k_rope, v) + (1 - m) * GDN2(q, k, v; g, b, w)
+    y = m * SWA_W(q_rope, k_rope, v) + (1 - m) * LIN(q, k, v)
+
+LIN is chosen by config.linear_attn; all three run on the same projections without
+RoPE (as in Liger's GLA branch), and the rest of this docstring holds for each:
+
+  gdn2  GDN-2, described below (the default; the package is named after it)
+  gdn   Gated DeltaNet (fla's chunk_gated_delta_rule): one decay and one beta per head,
+            S_t = a_t (I - beta_t k_t k_t^T) S_{t-1} + beta_t k_t v_t^T,  o_t = S_t^T q_t / sqrt(d)
+        q, k L2-normalized; a_t = exp(-exp(A_log) softplus(a_proj x_t + dt_bias)),
+        beta_t = sigmoid(b_proj x_t). This is GDN-2 with the decay, erase and write gates
+        each one scalar per head (b = w = beta).
+  gla   Gated linear attention (fla's chunk_gla): a per-channel decay, no erase,
+            S_t = Diag(a_t) S_{t-1} + k_t v_t^T,  o_t = S_t^T q_t
+        with log a_t = logsigmoid(gk_proj x_t) / 16 (gk_proj low rank, 16, as in GLA) and
+        q, k passed through a softmax over the head dimension with scale 1, Liger's GLA
+        feature map, which keeps the unnormalized sum bounded.
+
+The GDN-2 branch:
 
   SWA_W   softmax over the last W tokens (default 64), with RoPE, as in LoLCATs
           and Liger.
@@ -42,7 +59,8 @@ trained checkpoint loads with them, e.g. from_pretrained(path, ablate_gdn2=True)
   ablate_gdn2   the GDN-2 branch's output is dropped: softmax over the sinks (if any)
                 and the window only
 
-New parameters all have names starting with "gdn2_". They are trained in stage 1
+New parameters all have names starting with "<linear_attn>_" (gdn2_, gdn_ or gla_);
+ablate_gdn2 drops whichever linear branch is used. They are trained in stage 1
 (attention transfer): with output_attentions=True each layer returns
 (y_softmax, y_hybrid) per head before o_proj, and the trainer minimizes their MSE.
 As in LoLCATs, the layer then passes y_softmax (the teacher's output) forward, so each
@@ -69,14 +87,22 @@ from transformers.models.llama.modeling_llama import (
 )
 
 
+LINEAR_ATTNS = ("gdn2", "gdn", "gla")
+GLA_GATE_RANK = 16  # GLA's low-rank gate width
+GLA_GATE_NORMALIZER = 16  # GLA's log-decay divisor
+
+
 class LolcatsGDN2Config(LlamaConfig):
     model_type = "lolcats_gdn2"
 
     def __init__(self, window_size: int = 64, gate_rank: int | None = None, mix_init: float = 0.0,
                  allow_neg_eigval: bool = False, use_sinks: bool = False, sink_size: int = 8,
-                 ablate_sinks: bool = False, ablate_gdn2: bool = False, **kwargs):
+                 ablate_sinks: bool = False, ablate_gdn2: bool = False, linear_attn: str = "gdn2", **kwargs):
         if window_size < 1 or (use_sinks and sink_size < 1):
             raise ValueError("window_size and sink_size must be positive")
+        if linear_attn not in LINEAR_ATTNS:
+            raise ValueError(f"linear_attn must be one of {LINEAR_ATTNS}, got {linear_attn!r}")
+        self.linear_attn = linear_attn  # linear branch: gdn2, gdn or gla
         self.window_size = window_size
         self.use_sinks = use_sinks  # paper layout: sinks + window under softmax, GDN-2 on the rest, summed
         self.sink_size = sink_size
@@ -84,7 +110,7 @@ class LolcatsGDN2Config(LlamaConfig):
         self.mix_init = mix_init  # initial softmax-window share logit; 0 gives 0.5
         self.allow_neg_eigval = allow_neg_eigval  # erase gate in [0, 2] instead of [0, 1]
         self.ablate_sinks = ablate_sinks  # eval ablation: sinks become ordinary GDN-2 tokens
-        self.ablate_gdn2 = ablate_gdn2  # eval ablation: drop the GDN-2 branch's output
+        self.ablate_gdn2 = ablate_gdn2  # eval ablation: drop the linear branch's output (any linear_attn)
         kwargs.setdefault("attn_implementation", "eager")  # always get a 4-D additive mask
         super().__init__(**kwargs)
 
@@ -117,6 +143,33 @@ def gdn2(q, k, v, g, b, w):
                                use_qk_l2norm_in_kernel=True, use_gate_in_kernel=False)
         return output
     return gdn2_reference(l2norm(q), l2norm(k), v, g, b, w, scale).to(v.dtype)
+
+
+def expand_heads(x: torch.Tensor, dim: int) -> torch.Tensor:
+    """[B, T, H] -> [B, T, H, dim], the same value on every channel."""
+    return x[..., None].expand(*x.shape, dim)
+
+
+def gdn(q, k, v, g, beta):
+    """Gated DeltaNet on [B, T, H, D] with g, beta [B, T, H]: fla's kernel on CUDA, the reference elsewhere."""
+    scale = q.shape[-1] ** -0.5
+    if q.is_cuda:
+        from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+        output, _ = chunk_gated_delta_rule(q=q, k=k, v=v, g=g.float(), beta=beta, scale=scale,
+                                           use_qk_l2norm_in_kernel=True)
+        return output
+    key_dim, value_dim = q.shape[-1], v.shape[-1]
+    return gdn2_reference(l2norm(q), l2norm(k), v, expand_heads(g, key_dim), expand_heads(beta, key_dim),
+                          expand_heads(beta, value_dim), scale).to(v.dtype)
+
+
+def gla(q, k, v, g):
+    """GLA on [B, T, H, D] with per-channel log decay g, scale 1 (q, k already feature-mapped)."""
+    if q.is_cuda:
+        from fla.ops.gla import chunk_gla
+        output, _ = chunk_gla(q=q, k=k, v=v, g=g.float(), scale=1.0)
+        return output
+    return gdn2_reference(q, k, v, g, torch.zeros_like(q), torch.ones_like(v), 1.0).to(v.dtype)
 
 
 def window_mask(length: int, window: int, device) -> torch.Tensor:
@@ -186,48 +239,104 @@ class GDN2HybridAttention(nn.Module):
         self.o_proj = nn.Linear(width, self.hidden_size, bias=config.attention_bias)
         self.rotary_emb = LlamaRotaryEmbedding(config=config)
 
-        # New GDN-2 parameters (low-rank gate projections, one value per query-head channel).
-        self.gdn2_f_proj = nn.Sequential(nn.Linear(self.hidden_size, rank, bias=False), nn.Linear(rank, width, bias=False))
-        self.gdn2_b_proj = nn.Sequential(nn.Linear(self.hidden_size, rank, bias=False), nn.Linear(rank, width, bias=True))
-        self.gdn2_w_proj = nn.Sequential(nn.Linear(self.hidden_size, rank, bias=False), nn.Linear(rank, width, bias=True))
-        self.gdn2_A_log = nn.Parameter(torch.empty(self.num_heads))
-        self.gdn2_dt_bias = nn.Parameter(torch.empty(width))
+        # New parameters of the linear branch, named "<linear_attn>_<name>".
+        self.kind = config.linear_attn
+        heads, hidden = self.num_heads, self.hidden_size
+
+        def low_rank(width_out, rank_, bias):
+            return nn.Sequential(nn.Linear(hidden, rank_, bias=False), nn.Linear(rank_, width_out, bias=bias))
+
+        if self.kind == "gdn2":  # low-rank gate projections, one value per query-head channel
+            projections = {"f_proj": low_rank(width, rank, False), "b_proj": low_rank(width, rank, True),
+                           "w_proj": low_rank(width, rank, True)}
+            vectors = {"A_log": heads, "dt_bias": width}
+        elif self.kind == "gdn":  # one decay and one beta per head, as in Gated DeltaNet
+            projections = {"a_proj": nn.Linear(hidden, heads, bias=False), "b_proj": nn.Linear(hidden, heads, bias=False)}
+            vectors = {"A_log": heads, "dt_bias": heads}
+        else:  # gla: per-channel decay from a rank-16 projection, as in GLA
+            projections = {"gk_proj": low_rank(width, GLA_GATE_RANK, True)}
+            vectors = {}
         # The sink layout adds the branches, so it has no mix.
-        self.gdn2_mix = None if config.use_sinks else nn.Parameter(torch.empty(self.num_heads))
-        for parameter in (self.gdn2_A_log, self.gdn2_dt_bias, self.gdn2_mix):
-            if parameter is not None:
-                parameter._no_weight_decay = True
-        for projection in (self.gdn2_f_proj, self.gdn2_b_proj, self.gdn2_w_proj):
-            for linear in projection:
-                linear._gdn2 = True  # LolcatsGDN2ForCausalLM._init_weights leaves these alone
-        self.reset_gdn2_parameters()
+        if not config.use_sinks:
+            vectors["mix"] = heads
+        for name, module in projections.items():
+            setattr(self, f"{self.kind}_{name}", module)
+            for linear in module.modules():
+                if isinstance(linear, nn.Linear):
+                    linear._lolcats_new = True  # LolcatsGDN2ForCausalLM._init_weights leaves these alone
+        for name, size in vectors.items():
+            parameter = nn.Parameter(torch.empty(size))
+            parameter._no_weight_decay = True
+            setattr(self, f"{self.kind}_{name}", parameter)
+        self.new_projections, self.new_vectors = tuple(projections), tuple(vectors)
+        self.reset_new_parameters()
+
+    def new(self, name: str):
+        """A new parameter or projection of the linear branch, by its name without the prefix."""
+        return getattr(self, f"{self.kind}_{name}")
 
     @torch.no_grad()
-    def reset_gdn2_parameters(self) -> None:
-        """GDN-2's own initialization for the new parameters (decay as in gdn2.py, gates at 0.5)."""
-        for projection in (self.gdn2_f_proj, self.gdn2_b_proj, self.gdn2_w_proj):
-            for linear in projection:
-                nn.init.xavier_uniform_(linear.weight, gain=2 ** -2.5)
-                if linear.bias is not None:
-                    nn.init.zeros_(linear.bias)
-        self.gdn2_A_log.copy_(torch.empty_like(self.gdn2_A_log, dtype=torch.float32).uniform_(1, 16).log())
-        dt = torch.exp(torch.rand(self.gdn2_dt_bias.shape, device=self.gdn2_dt_bias.device)
-                       * (math.log(0.1) - math.log(0.001)) + math.log(0.001)).clamp(min=1e-4)
-        self.gdn2_dt_bias.copy_(dt + torch.log(-torch.expm1(-dt)))
-        if self.gdn2_mix is not None:
-            self.gdn2_mix.fill_(self.config.mix_init)
+    def reset_new_parameters(self) -> None:
+        """Initialization for the new parameters: projections as in fla (xavier, gain 2^-2.5, zero
+        bias, so gates start at 0.5), decay as in gdn2.py / Mamba, mix at mix_init."""
+        for name in self.new_projections:
+            for linear in self.new(name).modules():
+                if isinstance(linear, nn.Linear):
+                    nn.init.xavier_uniform_(linear.weight, gain=2 ** -2.5)
+                    if linear.bias is not None:
+                        nn.init.zeros_(linear.bias)
+        if "A_log" in self.new_vectors:
+            A_log = self.new("A_log")
+            A_log.copy_(torch.empty_like(A_log, dtype=torch.float32).uniform_(1, 16).log())
+            dt_bias = self.new("dt_bias")
+            dt = torch.exp(torch.rand(dt_bias.shape, device=dt_bias.device)
+                           * (math.log(0.1) - math.log(0.001)) + math.log(0.001)).clamp(min=1e-4)
+            dt_bias.copy_(dt + torch.log(-torch.expm1(-dt)))
+        if "mix" in self.new_vectors:
+            self.new("mix").fill_(self.config.mix_init)
 
     def gates(self, hidden_states):
-        """Decay g (log, <= 0), erase b and write w, each [B, T, H, D]."""
+        """The linear branch's gates, from the layer input. g is a log decay (<= 0).
+
+        gdn2: (g, b, w), each [B, T, H, D]   gdn: (g, beta), each [B, T, H]   gla: (g,) [B, T, H, D]
+        """
         batch, length, _ = hidden_states.shape
         shape = (batch, length, self.num_heads, self.head_dim)
-        g = -self.gdn2_A_log.float().exp().repeat_interleave(self.head_dim) * F.softplus(
-            self.gdn2_f_proj(hidden_states).float() + self.gdn2_dt_bias.float())
-        b = self.gdn2_b_proj(hidden_states).sigmoid()
+        if self.kind == "gla":
+            g = F.logsigmoid(self.new("gk_proj")(hidden_states).float()) / GLA_GATE_NORMALIZER
+            return (g.view(shape),)
+        decay = "f_proj" if self.kind == "gdn2" else "a_proj"
+        g = -self.new("A_log").float().exp().repeat_interleave(shape[-1] if self.kind == "gdn2" else 1) * F.softplus(
+            self.new(decay)(hidden_states).float() + self.new("dt_bias").float())
+        b = self.new("b_proj")(hidden_states).sigmoid()
         if self.config.allow_neg_eigval:
             b = 2 * b
-        w = self.gdn2_w_proj(hidden_states).sigmoid()
+        if self.kind == "gdn":
+            return g, b
+        w = self.new("w_proj")(hidden_states).sigmoid()
         return g.view(shape), b.view(shape), w.view(shape)
+
+    def linear_attention(self, hidden_states, q, k, v, written):
+        """The linear branch on [B, T, H, D] (q, k without RoPE); tokens not `written` add nothing to the state."""
+        keep = written[:, :, None, None].to(k.dtype)
+        gates = self.gates(hidden_states)
+        if self.kind == "gla":
+            q, k = (x.float().softmax(-1).to(x.dtype) for x in (q, k))  # Liger's GLA feature map
+        k = k * keep
+        unshift = None
+        if self.config.use_sinks:
+            # Query t reads S_{t-W}: tokens inside the window reach it only through softmax.
+            q, unshift = delayed_read(q, self.window_size)
+        q, k, v = (x.contiguous() for x in (q, k, v))
+        if self.kind == "gdn2":
+            g, b, w = gates
+            output = gdn2(q, k, v, g.contiguous(), b.contiguous(), (w * keep).contiguous())
+        elif self.kind == "gdn":
+            g, beta = gates
+            output = gdn(q, k, v, g.contiguous(), (beta * keep[..., 0]).contiguous())
+        else:
+            output = gla(q, k, v, gates[0].contiguous())
+        return unshift(output) if unshift is not None else output
 
     def forward(self, hidden_states, attention_mask=None, position_ids=None, past_key_value=None,
                 output_attentions=False, use_cache=False, cache_position=None, position_embeddings=None, **kwargs):
@@ -258,18 +367,7 @@ class GDN2HybridAttention(nn.Module):
             written = real & ~sinks  # sinks reach the output only through softmax
         y_window = softmax_attention(q_rope, k_rope, v, attention_mask, allowed)  # [B, H, T, D]
 
-        g, b, w = self.gates(hidden_states)
-        q_lin, k_lin, v_lin = (x.transpose(1, 2) for x in (q, k, v))  # [B, T, H, D]
-        keep = written[:, :, None, None].to(k_lin.dtype)
-        k_lin, w = k_lin * keep, w * keep
-        unshift = None
-        if self.config.use_sinks:
-            # Query t reads S_{t-W}: tokens inside the window reach it only through softmax.
-            q_lin, unshift = delayed_read(q_lin, self.window_size)
-        y_linear = gdn2(q_lin.contiguous(), k_lin.contiguous(), v_lin.contiguous(),
-                        g.contiguous(), b.contiguous(), w.contiguous())
-        if unshift is not None:
-            y_linear = unshift(y_linear)
+        y_linear = self.linear_attention(hidden_states, *(x.transpose(1, 2) for x in (q, k, v)), written)
         y_linear = y_linear.transpose(1, 2).float()  # [B, H, T, D]
 
         if self.config.ablate_gdn2:
@@ -277,7 +375,7 @@ class GDN2HybridAttention(nn.Module):
         if self.config.use_sinks:
             y_pred = y_window + y_linear
         else:
-            mix = self.gdn2_mix.float().sigmoid()[None, :, None, None]
+            mix = self.new("mix").float().sigmoid()[None, :, None, None]
             y_pred = mix * y_window + (1 - mix) * y_linear
 
         attn_weights = None
@@ -321,16 +419,16 @@ class LolcatsGDN2ForCausalLM(LlamaForCausalLM):
         self.post_init()
 
     def _init_weights(self, module):
-        # Leave the GDN-2 parameters to reset_gdn2_parameters; Llama's init would
+        # Leave the new parameters to reset_new_parameters; Llama's init would
         # overwrite the decay parameterization of the gate projections.
         if isinstance(module, GDN2HybridAttention):
-            module.reset_gdn2_parameters()
+            module.reset_new_parameters()
             return
-        if getattr(module, "_gdn2", False):
+        if getattr(module, "_lolcats_new", False):
             return
         super()._init_weights(module)
 
-    def reset_gdn2_parameters(self) -> None:
+    def reset_new_parameters(self) -> None:
         for module in self.modules():
             if isinstance(module, GDN2HybridAttention):
-                module.reset_gdn2_parameters()
+                module.reset_new_parameters()

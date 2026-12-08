@@ -1,10 +1,12 @@
-"""LoLCATs linearization of Llama-3-8B: Hedgehog linear attention (Liger) or GDN-2.
+"""LoLCATs linearization of Llama-3-8B: Hedgehog linear attention (Liger), GDN-2, GDN or GLA.
 
   --attn hedgehog  Liger's LoLCATs model: sliding-window softmax + Hedgehog linear attention
   --attn gdn2      RecurrentMemory/src/lolcats_gdn2: sliding-window softmax + GDN-2
+  --attn gdn       the same hybrid with Gated DeltaNet (fla's chunk_gated_delta_rule)
+  --attn gla       the same hybrid with GLA (fla's chunk_gla)
 
   stage_1  attention transfer (configs/lolcats_at.yaml): only the new attention
-           parameters train (Hedgehog feature maps, or the gdn2_* gates and mix),
+           parameters train (Hedgehog feature maps, or the <attn>_* gates and mix),
            matching each layer's softmax attention output with MSE
   stage_2  LoRA finetune of q/k/v (configs/lolcats_ar.yaml), starting from stage 1
 
@@ -12,16 +14,17 @@ Usage:
   python train_lolcats.py --attn gdn2 --cfg stage_1 --base /path/to/lolcats_base --output-dir /path/to/out
   python train_lolcats.py --attn gdn2 --cfg stage_2 --output-dir /path/to/out
 
-GDN-2 layout (--attn gdn2 only):
-  default   softmax over the last 64 tokens, mixed with GDN-2 by a learned per-head weight
+Hybrid layout (--attn gdn2, gdn or gla):
+  default   softmax over the last 64 tokens, mixed with the linear branch by a learned per-head weight
   --sinks   arXiv 2607.07706, Eq. 14: softmax over the first 8 tokens (sinks) and the
-            last 56, plus GDN-2 on the tokens between them, summed. --sink-size and
-            --window change the 8 and 56.
+            last 56, plus the linear branch on the tokens between them, summed.
+            --sink-size and --window change the 8 and 56.
 Each layout gets its own folder: <output-dir>/<variant>/<config name>/, with variant
-gdn2, gdn2-sink8-w56, hedgehog. stage_2 starts from <output-dir>/<variant>/lolcats_at/best
-unless --base is given; pass the same layout flags as in stage 1.
+e.g. gdn2, gdn2-sink8-w56, gla-sink8-w56, hedgehog. stage_2 starts from
+<output-dir>/<variant>/lolcats_at/best unless --base is given; pass the same --attn and
+layout flags as in stage 1.
 --base holds the Llama-3-8B weights and tokenizer. For hedgehog its config.json must
-be Liger's checkpoints/lolcats_base/config.json; for gdn2 any Llama config works.
+be Liger's checkpoints/lolcats_base/config.json; for the hybrids any Llama config works.
 
 This replaces Liger's training/train.py, which loads the model with LolcatsConfig()
 defaults (Llama-2 sizes) instead of the checkpoint's config, and caches data in
@@ -38,12 +41,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 LIGER = ROOT / "third_party" / "Liger"
 STAGES = {"stage_1": "lolcats_at.yaml", "stage_2": "lolcats_ar.yaml"}
+HYBRIDS = ("gdn2", "gdn", "gla")  # linear branches of RecurrentMemory/src/lolcats_gdn2
 
 
 def load_model(attn: str, base: str, layout: dict | None = None):
     import torch
 
-    if attn == "gdn2":
+    if attn in HYBRIDS:
         sys.path.insert(0, str(ROOT / "RecurrentMemory" / "src"))
         from lolcats_gdn2 import LolcatsGDN2Config, LolcatsGDN2ForCausalLM
 
@@ -52,25 +56,26 @@ def load_model(attn: str, base: str, layout: dict | None = None):
         if trained:
             # A stage-1 hybrid: its layout is fixed, and the flags must agree with it.
             saved = {name: getattr(model_config, name) for name in layout}
-            relevant = list(layout) if layout["use_sinks"] else ["use_sinks", "window_size"]
+            relevant = list(layout) if layout["use_sinks"] else ["linear_attn", "use_sinks", "window_size"]
             if any(saved[name] != layout[name] for name in relevant):
                 raise ValueError(f"{base} was trained with {saved}, but the flags ask for {layout}")
         else:
             for name, value in layout.items():
                 setattr(model_config, name, value)
-        print(f"GDN-2 layout: use_sinks={model_config.use_sinks}, sink_size={model_config.sink_size}, "
+        print(f"hybrid layout: linear_attn={model_config.linear_attn}, use_sinks={model_config.use_sinks}, "
+              f"sink_size={model_config.sink_size}, "
               f"window={model_config.window_size}")
         model, info = LolcatsGDN2ForCausalLM.from_pretrained(
             base, config=model_config, torch_dtype=torch.bfloat16,
             device_map="cuda", output_loading_info=True)
         missing = info["missing_keys"]
-        unexpected = [name for name in missing if ".gdn2_" not in name]
+        unexpected = [name for name in missing if f".{attn}_" not in name]
         if unexpected or info["unexpected_keys"]:
             raise RuntimeError(f"checkpoint does not match the model: missing {unexpected}, "
                                f"unexpected {info['unexpected_keys']}")
-        if missing:  # starting from plain Llama: give the new parameters GDN-2's initialization
-            model.reset_gdn2_parameters()
-            print(f"initialized {len(missing)} new GDN-2 tensors")
+        if missing:  # starting from plain Llama: give the new parameters their own initialization
+            model.reset_new_parameters()
+            print(f"initialized {len(missing)} new {attn} tensors")
         return model
 
     import lolcats  # noqa: F401  registers Liger's LolcatsConfig with AutoModel
@@ -85,7 +90,7 @@ def select_trainable(model, attn: str, config):
 
     train = config.train
     if config.model.name == "lolcats_at":
-        marker = ".gdn2_" if attn == "gdn2" else "feature_map"
+        marker = f".{attn}_" if attn in HYBRIDS else "feature_map"
         for name, parameter in model.named_parameters():
             parameter.requires_grad = marker in name
         return model
@@ -165,15 +170,15 @@ def train(config, attn: str, cache_dir: str, layout: dict | None = None) -> None
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--attn", choices=("hedgehog", "gdn2"), default="hedgehog")
+    parser.add_argument("--attn", choices=("hedgehog",) + HYBRIDS, default="hedgehog")
     parser.add_argument("--cfg", required=True, help="stage_1, stage_2, or a path to a Liger yaml")
     parser.add_argument("--base", type=Path, help="model to start from (overrides the yaml's placeholder path)")
     parser.add_argument("--output-dir", type=Path, default=LIGER / "checkpoints",
                         help="checkpoints go to <output-dir>/<attn>/<config name>/")
     parser.add_argument("--sinks", action="store_true",
-                        help="gdn2: arXiv 2607.07706 layout (sinks + window under softmax, GDN-2 between, summed)")
-    parser.add_argument("--sink-size", type=int, default=8, help="gdn2 --sinks: number of sink tokens")
-    parser.add_argument("--window", type=int, help="gdn2: softmax window (default 56 with --sinks, else 64)")
+                        help="hybrids: arXiv 2607.07706 layout (sinks + window under softmax, linear branch between, summed)")
+    parser.add_argument("--sink-size", type=int, default=8, help="hybrids with --sinks: number of sink tokens")
+    parser.add_argument("--window", type=int, help="hybrids: softmax window (default 56 with --sinks, else 64)")
     parser.add_argument("--data-cache", type=Path,
                         default=Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")) / "datasets")
     args = parser.parse_args()
@@ -182,14 +187,15 @@ def main() -> None:
     if not cfg.is_file():
         parser.error(f"config not found: {cfg}")
     layout, variant = None, args.attn
-    if args.attn == "gdn2":
+    if args.attn in HYBRIDS:
         window = args.window or (56 if args.sinks else 64)
         if window < 1 or args.sink_size < 1:
             parser.error("--window and --sink-size must be positive")
-        layout = {"use_sinks": args.sinks, "sink_size": args.sink_size, "window_size": window}
-        variant = f"gdn2-sink{args.sink_size}-w{window}" if args.sinks else ("gdn2" if window == 64 else f"gdn2-w{window}")
+        layout = {"linear_attn": args.attn, "use_sinks": args.sinks, "sink_size": args.sink_size, "window_size": window}
+        variant = (f"{args.attn}-sink{args.sink_size}-w{window}" if args.sinks
+                   else (args.attn if window == 64 else f"{args.attn}-w{window}"))
     elif args.sinks or args.window:
-        parser.error("--sinks and --window apply to --attn gdn2 only")
+        parser.error("--sinks and --window apply to --attn gdn2, gdn or gla only")
     output_dir = args.output_dir.resolve() / variant
     base = args.base
     if base is None and args.cfg == "stage_2":
