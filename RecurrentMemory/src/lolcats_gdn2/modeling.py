@@ -277,9 +277,10 @@ class GDN2HybridAttention(nn.Module):
                 if isinstance(linear, nn.Linear):
                     linear._lolcats_new = True  # LolcatsGDN2ForCausalLM._init_weights leaves these alone
         for name, size in vectors.items():
-            parameter = nn.Parameter(torch.empty(size))
-            parameter._no_weight_decay = True
-            setattr(self, f"{self.kind}_{name}", parameter)
+            setattr(self, f"{self.kind}_{name}", nn.Parameter(torch.empty(size)))
+            # Flag after registering: from_pretrained's empty-weight init (accelerate) re-creates
+            # each parameter as Parameter(data, **old.__dict__), which rejects extra attributes.
+            self.new(name)._no_weight_decay = True
         self.new_projections, self.new_vectors = tuple(projections), tuple(vectors)
         self.reset_new_parameters()
 

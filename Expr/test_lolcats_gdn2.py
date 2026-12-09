@@ -184,6 +184,18 @@ class HybridModel(unittest.TestCase):
         with torch.no_grad():
             torch.testing.assert_close(again(ids).logits, loaded(ids).logits)
 
+    def test_trained_checkpoint_loads_with_empty_weight_init(self):
+        """train_lolcats (device_map=...) and lm-eval load with low_cpu_mem_usage, where accelerate
+        re-creates every parameter on the meta device; stage 2 crashed here once (job 3746094)."""
+        for kind in ("gdn2", "gdn", "gla"):
+            for sinks in (False, True):
+                _, hybrid, _, _ = tiny_pair(linear_attn=kind, use_sinks=sinks)
+                with tempfile.TemporaryDirectory() as directory:
+                    hybrid.save_pretrained(directory)
+                    loaded = LolcatsGDN2ForCausalLM.from_pretrained(directory, low_cpu_mem_usage=True)
+                for (name, expected), (_, got) in zip(hybrid.named_parameters(), loaded.named_parameters()):
+                    torch.testing.assert_close(got, expected, msg=f"{kind} sinks={sinks} {name}")
+
 
 class SinkLayout(unittest.TestCase):
     """use_sinks=True: the paper's Eq. 14 (arXiv 2607.07706)."""
