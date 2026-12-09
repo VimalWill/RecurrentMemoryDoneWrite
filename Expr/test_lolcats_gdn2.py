@@ -13,7 +13,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "RecurrentMemory" / "src"))
 from transformers import LlamaConfig, LlamaForCausalLM  # noqa: E402
-from transformers.models.llama.modeling_llama import apply_rotary_pos_emb, repeat_kv  # noqa: E402
+from transformers.models.llama.modeling_llama import LlamaRMSNorm, apply_rotary_pos_emb, repeat_kv  # noqa: E402
 
 from lolcats_gdn2 import LolcatsGDN2Config, LolcatsGDN2ForCausalLM, gdn2_reference  # noqa: E402
 from lolcats_gdn2.modeling import GDN2HybridAttention, l2norm  # noqa: E402
@@ -386,6 +386,79 @@ class OtherLinearBranches(unittest.TestCase):
     def test_unknown_kind_is_rejected(self):
         with self.assertRaises(ValueError):
             LolcatsGDN2Config(**TINY, linear_attn="mamba")
+
+
+class Qwen3QKNorm(unittest.TestCase):
+    """qk_norm=True: Qwen3 = Llama + RMSNorm over each head of q and k before RoPE."""
+
+    @staticmethod
+    def qwen3_pair(**extra):
+        """A tiny Llama turned into a Qwen3 by wrapping q_proj/k_proj with per-head norms, and the hybrid."""
+        torch.manual_seed(0)
+        llama = LlamaForCausalLM(LlamaConfig(**TINY, attn_implementation="eager")).eval()
+        dim = TINY["hidden_size"] // TINY["num_attention_heads"]
+        norms = {}
+        for index, layer in enumerate(llama.model.layers):
+            attention = layer.self_attn
+            for name in ("q", "k"):
+                norm = LlamaRMSNorm(dim, eps=llama.config.rms_norm_eps)
+                norm.weight.data = 1 + 0.5 * torch.randn(dim)  # not ones, so a missing norm shows
+                norms[f"model.layers.{index}.self_attn.{name}_norm.weight"] = norm.weight.data.clone()
+                projection = getattr(attention, f"{name}_proj")
+                setattr(attention, f"{name}_proj", torch.nn.Sequential(
+                    projection, torch.nn.Unflatten(-1, (-1, dim)), norm, torch.nn.Flatten(-2)))
+        state = {name.replace("_proj.0.", "_proj."): value for name, value in llama.state_dict().items()
+                 if "_proj.2." not in name}
+        state.update(norms)
+        hybrid = LolcatsGDN2ForCausalLM(LolcatsGDN2Config(**TINY, qk_norm=True, **extra)).eval()
+        missing, unexpected = hybrid.load_state_dict(state, strict=False)
+        return llama, hybrid, state, missing, unexpected
+
+    def test_norm_weights_load_and_only_branch_parameters_are_new(self):
+        _, _, _, missing, unexpected = self.qwen3_pair()
+        self.assertEqual(unexpected, [])
+        self.assertTrue(missing and all(".gdn2_" in name for name in missing), missing)
+
+    def test_without_qk_norm_the_norm_weights_are_unexpected(self):
+        _, _, state, _, _ = self.qwen3_pair()
+        plain = LolcatsGDN2ForCausalLM(LolcatsGDN2Config(**TINY))
+        _, unexpected = plain.load_state_dict(state, strict=False)
+        self.assertTrue(unexpected and all("_norm." in name for name in unexpected))
+
+    def test_softmax_only_reproduces_qwen3_and_stage1_targets(self):
+        qwen3, hybrid, _, _, _ = self.qwen3_pair(window_size=64)
+        for module in hybrid.modules():
+            if isinstance(module, GDN2HybridAttention):
+                module.gdn2_mix.data.fill_(100.0)
+        ids = torch.randint(0, 97, (2, 20))
+        captured = []
+        handles = [layer.self_attn.o_proj.register_forward_pre_hook(
+            lambda module, inputs: captured.append(inputs[0])) for layer in qwen3.model.layers]
+        with torch.no_grad():
+            expected = qwen3(ids).logits
+            torch.testing.assert_close(hybrid(ids).logits, expected, atol=1e-4, rtol=1e-4)
+            attentions = hybrid(ids, output_attentions=True).attentions
+        for handle in handles:
+            handle.remove()
+        self.assertEqual(len(captured), len(attentions))
+        for (y_true, _), target in zip(attentions, captured):
+            torch.testing.assert_close(y_true.transpose(1, 2).reshape(2, 20, -1), target, atol=1e-5, rtol=1e-5)
+
+    def test_every_branch_and_layout_trains_only_its_parameters(self):
+        for kind in ("gdn2", "gdn", "gla"):
+            for use_sinks in (False, True):
+                with self.subTest(kind=kind, use_sinks=use_sinks):
+                    _, hybrid, _, _, _ = self.qwen3_pair(linear_attn=kind, use_sinks=use_sinks, sink_size=2, window_size=4)
+                    hybrid.train()
+                    for name, parameter in hybrid.named_parameters():
+                        parameter.requires_grad = f".{kind}_" in name
+                    attentions = hybrid(torch.randint(0, 97, (2, 24)), output_attentions=True).attentions
+                    sum(torch.nn.functional.mse_loss(true, pred) for true, pred in attentions).backward()
+                    for name, parameter in hybrid.named_parameters():
+                        if f".{kind}_" in name:
+                            self.assertGreater(parameter.grad.abs().sum().item(), 0, name)
+                        else:
+                            self.assertIsNone(parameter.grad, name)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA and the GDN-2 Triton kernel")

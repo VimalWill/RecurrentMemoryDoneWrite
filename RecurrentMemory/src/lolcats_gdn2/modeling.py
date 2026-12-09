@@ -66,6 +66,12 @@ ablate_gdn2 drops whichever linear branch is used. They are trained in stage 1
 As in LoLCATs, the layer then passes y_softmax (the teacher's output) forward, so each
 layer is trained on the teacher's hidden states; the model's output is the teacher's.
 
+Base models: Llama, and Qwen3 dense models (e.g. Qwen3-8B) with qk_norm=True. Qwen3
+is Llama plus an RMSNorm over each head of q and k, applied before RoPE
+(q_norm / k_norm, loaded from the checkpoint and frozen like q/k/v); both branches use
+the normalized q and k, as the base model does. Qwen3's sliding-window layers are not
+supported (Qwen3-8B has none).
+
 Written for transformers 4.46 (the version Liger pins). Training and full-sequence
 evaluation only: incremental decoding with a cache is not implemented.
 """
@@ -81,6 +87,7 @@ from transformers.models.llama.modeling_llama import (
     LlamaDecoderLayer,
     LlamaForCausalLM,
     LlamaModel,
+    LlamaRMSNorm,
     LlamaRotaryEmbedding,
     apply_rotary_pos_emb,
     repeat_kv,
@@ -97,7 +104,8 @@ class LolcatsGDN2Config(LlamaConfig):
 
     def __init__(self, window_size: int = 64, gate_rank: int | None = None, mix_init: float = 0.0,
                  allow_neg_eigval: bool = False, use_sinks: bool = False, sink_size: int = 8,
-                 ablate_sinks: bool = False, ablate_gdn2: bool = False, linear_attn: str = "gdn2", **kwargs):
+                 ablate_sinks: bool = False, ablate_gdn2: bool = False, linear_attn: str = "gdn2",
+                 qk_norm: bool = False, **kwargs):
         if window_size < 1 or (use_sinks and sink_size < 1):
             raise ValueError("window_size and sink_size must be positive")
         if linear_attn not in LINEAR_ATTNS:
@@ -111,6 +119,7 @@ class LolcatsGDN2Config(LlamaConfig):
         self.allow_neg_eigval = allow_neg_eigval  # erase gate in [0, 2] instead of [0, 1]
         self.ablate_sinks = ablate_sinks  # eval ablation: sinks become ordinary GDN-2 tokens
         self.ablate_gdn2 = ablate_gdn2  # eval ablation: drop the linear branch's output (any linear_attn)
+        self.qk_norm = qk_norm  # Qwen3: RMSNorm over each head of q and k before RoPE
         kwargs.setdefault("attn_implementation", "eager")  # always get a 4-D additive mask
         super().__init__(**kwargs)
 
@@ -238,6 +247,9 @@ class GDN2HybridAttention(nn.Module):
         self.v_proj = nn.Linear(self.hidden_size, self.num_key_value_heads * self.head_dim, bias=config.attention_bias)
         self.o_proj = nn.Linear(width, self.hidden_size, bias=config.attention_bias)
         self.rotary_emb = LlamaRotaryEmbedding(config=config)
+        if config.qk_norm:  # Qwen3's q_norm / k_norm, same names as in its checkpoint
+            self.q_norm = LlamaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
+            self.k_norm = LlamaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
 
         # New parameters of the linear branch, named "<linear_attn>_<name>".
         self.kind = config.linear_attn
@@ -346,6 +358,8 @@ class GDN2HybridAttention(nn.Module):
 
         q = self.q_proj(hidden_states).view(batch, length, self.num_heads, self.head_dim)
         k = self.k_proj(hidden_states).view(batch, length, self.num_key_value_heads, self.head_dim)
+        if self.config.qk_norm:
+            q, k = self.q_norm(q), self.k_norm(k)
         v = self.v_proj(hidden_states).view(batch, length, self.num_key_value_heads, self.head_dim)
         k, v = (repeat_kv(x.transpose(1, 2), self.num_key_value_groups) for x in (k, v))  # [B, H, T, D]
         q = q.transpose(1, 2)

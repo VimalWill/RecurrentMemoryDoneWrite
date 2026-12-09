@@ -1,4 +1,4 @@
-"""LoLCATs linearization of Llama-3-8B: Hedgehog linear attention (Liger), GDN-2, GDN or GLA.
+"""LoLCATs linearization of Llama-3-8B or Qwen3-8B: Hedgehog (Liger), GDN-2, GDN or GLA.
 
   --attn hedgehog  Liger's LoLCATs model: sliding-window softmax + Hedgehog linear attention
   --attn gdn2      RecurrentMemory/src/lolcats_gdn2: sliding-window softmax + GDN-2
@@ -13,6 +13,7 @@
 Usage:
   python train_lolcats.py --attn gdn2 --cfg stage_1 --base /path/to/lolcats_base --output-dir /path/to/out
   python train_lolcats.py --attn gdn2 --cfg stage_2 --output-dir /path/to/out
+  python train_lolcats.py --model qwen3 --attn gdn2 --sinks --cfg stage_1 --base /path/to/Qwen3-8B --output-dir /path/to/out
 
 Hybrid layout (--attn gdn2, gdn or gla):
   default   softmax over the last 64 tokens, mixed with the linear branch by a learned per-head weight
@@ -23,8 +24,11 @@ Each layout gets its own folder: <output-dir>/<variant>/<config name>/, with var
 e.g. gdn2, gdn2-sink8-w56, gla-sink8-w56, hedgehog. stage_2 starts from
 <output-dir>/<variant>/lolcats_at/best unless --base is given; pass the same --attn and
 layout flags as in stage 1.
---base holds the Llama-3-8B weights and tokenizer. For hedgehog its config.json must
-be Liger's checkpoints/lolcats_base/config.json; for the hybrids any Llama config works.
+--base holds the base model's weights and tokenizer. For hedgehog its config.json must
+be Liger's checkpoints/lolcats_base/config.json; for the hybrids any Llama config works,
+or a Qwen3 dense model (e.g. Qwen3-8B) with --model qwen3. Qwen3 runs go to
+<output-dir>/qwen3-<variant>/, so they never mix with the Llama runs; --model must match
+the base model (checked) and is needed in stage 2 too, to find the stage-1 folder.
 
 This replaces Liger's training/train.py, which loads the model with LolcatsConfig()
 defaults (Llama-2 sizes) instead of the checkpoint's config, and caches data in
@@ -64,7 +68,7 @@ def load_model(attn: str, base: str, layout: dict | None = None):
         if trained:
             # A stage-1 hybrid: its layout is fixed, and the flags must agree with it.
             saved = {name: getattr(model_config, name) for name in layout}
-            relevant = list(layout) if layout["use_sinks"] else ["linear_attn", "use_sinks", "window_size"]
+            relevant = list(layout) if layout["use_sinks"] else ["linear_attn", "qk_norm", "use_sinks", "window_size"]
             if any(saved[name] != layout[name] for name in relevant):
                 raise ValueError(f"{base} was trained with {saved}, but the flags ask for {layout}")
         else:
@@ -206,6 +210,8 @@ def train(config, attn: str, cache_dir: str, layout: dict | None = None,
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--attn", choices=("hedgehog",) + HYBRIDS, default="hedgehog")
+    parser.add_argument("--model", choices=("llama3", "qwen3"), default="llama3",
+                        help="base model family; qwen3 needs a hybrid --attn (adds Qwen3's q/k norms)")
     parser.add_argument("--cfg", required=True, help="stage_1, stage_2, or a path to a Liger yaml")
     parser.add_argument("--base", type=Path, help="model to start from (overrides the yaml's placeholder path)")
     parser.add_argument("--output-dir", type=Path, default=LIGER / "checkpoints",
@@ -229,11 +235,14 @@ def main() -> None:
         window = args.window or (56 if args.sinks else 64)
         if window < 1 or args.sink_size < 1:
             parser.error("--window and --sink-size must be positive")
-        layout = {"linear_attn": args.attn, "use_sinks": args.sinks, "sink_size": args.sink_size, "window_size": window}
+        layout = {"linear_attn": args.attn, "qk_norm": args.model == "qwen3", "use_sinks": args.sinks,
+                  "sink_size": args.sink_size, "window_size": window}
         variant = (f"{args.attn}-sink{args.sink_size}-w{window}" if args.sinks
                    else (args.attn if window == 64 else f"{args.attn}-w{window}"))
-    elif args.sinks or args.window:
-        parser.error("--sinks and --window apply to --attn gdn2, gdn or gla only")
+    elif args.sinks or args.window or args.model != "llama3":
+        parser.error("--sinks, --window and --model qwen3 apply to --attn gdn2, gdn or gla only")
+    if args.model != "llama3":
+        variant = f"{args.model}-{variant}"
     output_dir = args.output_dir.resolve() / variant
     base = args.base
     if base is None and args.cfg == "stage_2":
@@ -248,6 +257,17 @@ def main() -> None:
             parser.error(f"{base} has no {required}; see the docstring for what --base needs")
     if not any(base.glob("*.safetensors")) and not any(base.glob("*.bin")):
         parser.error(f"{base} has no model weights (*.safetensors or *.bin)")
+    if args.attn in HYBRIDS:
+        base_config = json.loads((base / "config.json").read_text())
+        kind = base_config.get("model_type")
+        family = ("qwen3" if base_config.get("qk_norm") else "llama3") if kind == "lolcats_gdn2" else \
+            {"llama": "llama3", "qwen3": "qwen3"}.get(kind)
+        if family is None:
+            parser.error(f"{base} is a {kind!r} model; the hybrids support llama and qwen3 bases")
+        if family != args.model:
+            parser.error(f"{base} is a {family} model but --model is {args.model}")
+        if base_config.get("use_sliding_window"):
+            parser.error(f"{base} uses sliding-window attention layers, which the hybrid does not support")
 
     # Liger imports its packages (training, lolcats) from its own root.
     os.chdir(LIGER)
