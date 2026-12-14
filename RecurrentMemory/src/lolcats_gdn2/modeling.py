@@ -66,6 +66,37 @@ ablate_gdn2 drops whichever linear branch is used. They are trained in stage 1
 As in LoLCATs, the layer then passes y_softmax (the teacher's output) forward, so each
 layer is trained on the teacher's hidden states; the model's output is the teacher's.
 
+Gated window (swa_gate=True), a sink-free variant of the summed layout:
+
+    y_t = sigmoid(W x_t + c) * SWA_W(t)  +  read of S_{: t-W} by q_t
+
+  the window keeps all W tokens (no sinks), the memory writes every real token and
+  query t reads the state as it was at t - W (as with sinks), the branches are added
+  (no mix), and a headwise gate from the layer input scales the window output down
+  (Qiu et al. style). W starts at 0 and c at swa_gate_init = 3 (gate ≈ 0.95), so
+  training starts near a plain sum. The gate can lower the window but not raise the
+  memory; evaluate with ablate_gdn2 to see whether the memory is used. With
+  use_sinks=True as well, the gate scales the sinks + window softmax.
+
+Key preconditioning (key_precond=True; gdn2 and gdn only). The delta-rule branch is
+given corrected keys in place of k, in both its prediction and its write; the
+recurrence and kernel are unchanged:
+
+    k_hat_t ∝ (I - U_r diag(alpha) U_r^T) (k_t - k*_t)
+
+  k_t      the key, normalized to unit length
+  k*_t     causal mean of the earlier written unit keys (k*_t = 0 with none); with
+           gradients
+  U_r      top-r eigenvectors (r = key_precond_rank) of the centered covariance of the
+           written unit keys in all completed chunks before t's chunk (chunks of
+           key_precond_chunk written tokens; the first chunk gets U_r = 0); detached
+  alpha    sigmoid of a learned logit per head and direction; the logit starts at 0
+           (alpha = 0.5, key_precond_alpha_init), as in the method
+Only written tokens (not padding, not sinks) enter k*, U_r and the chunk count, so
+padding and sinks change nothing. Softmax attention is unchanged by a shared shift of
+the keys (q.k* is the same for every key); the delta-rule memory is not, and stores it.
+key_precond_rank = 0 gives centering only.
+
 Base models: Llama, and Qwen3 dense models (e.g. Qwen3-8B) with qk_norm=True. Qwen3
 is Llama plus an RMSNorm over each head of q and k, applied before RoPE
 (q_norm / k_norm, loaded from the checkpoint and frozen like q/k/v); both branches use
@@ -105,7 +136,9 @@ class LolcatsGDN2Config(LlamaConfig):
     def __init__(self, window_size: int = 64, gate_rank: int | None = None, mix_init: float = 0.0,
                  allow_neg_eigval: bool = False, use_sinks: bool = False, sink_size: int = 8,
                  ablate_sinks: bool = False, ablate_gdn2: bool = False, linear_attn: str = "gdn2",
-                 qk_norm: bool = False, **kwargs):
+                 qk_norm: bool = False, key_precond: bool = False, key_precond_rank: int = 4,
+                 key_precond_chunk: int = 64, key_precond_alpha_init: float = 0.5,
+                 swa_gate: bool = False, swa_gate_init: float = 3.0, **kwargs):
         if window_size < 1 or (use_sinks and sink_size < 1):
             raise ValueError("window_size and sink_size must be positive")
         if linear_attn not in LINEAR_ATTNS:
@@ -120,6 +153,16 @@ class LolcatsGDN2Config(LlamaConfig):
         self.ablate_sinks = ablate_sinks  # eval ablation: sinks become ordinary GDN-2 tokens
         self.ablate_gdn2 = ablate_gdn2  # eval ablation: drop the linear branch's output (any linear_attn)
         self.qk_norm = qk_norm  # Qwen3: RMSNorm over each head of q and k before RoPE
+        if key_precond and linear_attn == "gla":
+            raise ValueError("key_precond is for the delta-rule branches (gdn2, gdn), not gla")
+        if key_precond_rank < 0 or key_precond_chunk < 1 or not 0 < key_precond_alpha_init < 1:
+            raise ValueError("key_precond needs rank >= 0, chunk >= 1 and 0 < alpha_init < 1")
+        self.swa_gate = swa_gate  # headwise sigmoid gate on the window output; summed layout, no sinks needed
+        self.swa_gate_init = swa_gate_init  # gate bias at the start; sigmoid(3) ≈ 0.95
+        self.key_precond = key_precond  # delta-rule keys: centered, top-r directions suppressed
+        self.key_precond_rank = key_precond_rank
+        self.key_precond_chunk = key_precond_chunk
+        self.key_precond_alpha_init = key_precond_alpha_init
         kwargs.setdefault("attn_implementation", "eager")  # always get a 4-D additive mask
         super().__init__(**kwargs)
 
@@ -179,6 +222,59 @@ def gla(q, k, v, g):
         output, _ = chunk_gla(q=q, k=k, v=v, g=g.float(), scale=1.0)
         return output
     return gdn2_reference(q, k, v, g, torch.zeros_like(q), torch.ones_like(v), 1.0).to(v.dtype)
+
+
+@torch.no_grad()
+def causal_key_basis(keys, written, chunk: int, rank: int):
+    """U [B, T, H, K, rank] for every token: the top-`rank` eigenvectors (largest first) of
+    the centered covariance of the written keys in all completed chunks before the token's
+    chunk. Chunks are counted in written tokens; directions with (near) zero variance and
+    the first chunk get zero vectors. keys [B, T, H, K] (unit, fp32), written [B, T].
+
+    The written tokens are moved to the front in their original order (a stable sort), so
+    chunk c is the contiguous block [c*C, (c+1)*C) and every chunk's moments come from one
+    batched matmul over keys reshaped to [B, N, C, H, K]."""
+    batch, length, heads, dim = keys.shape
+    before = written.long().cumsum(1) - written.long()  # written tokens before t
+    token_chunk = before // chunk  # [B, T]
+    chunks = -(-length // chunk)
+    order = torch.sort((~written).to(torch.uint8), dim=1, stable=True).indices  # written first
+    member = written.gather(1, order).to(keys.dtype)
+    compact = keys.gather(1, order[:, :, None, None].expand_as(keys)) * member[:, :, None, None]
+    padding = chunks * chunk - length
+    compact = F.pad(compact, (0, 0, 0, 0, 0, padding)).view(batch, chunks, chunk, heads, dim)
+    count = F.pad(member, (0, padding)).view(batch, chunks, chunk).sum(2)  # [B, N]
+    first = compact.sum(2)  # [B, N, H, K]
+    second = torch.einsum("bnchk,bnchl->bnhkl", compact, compact)  # [B, N, H, K, K]
+    # statistics of chunks 0..c-1, for chunks c = 1..N-1 (chunk 0 has none)
+    count, first, second = (x.cumsum(1)[:, :-1] for x in (count, first, second))
+    n = count[:, :, None, None].clamp(min=1)
+    mean = first / n
+    covariance = second / n[..., None] - mean[..., :, None] * mean[..., None, :]
+    values, vectors = torch.linalg.eigh(covariance)
+    values, vectors = values.flip(-1)[..., :rank], vectors.flip(-1)[..., :rank]
+    supported = (values > values[..., :1].clamp(min=1e-12) * 1e-6) & (count[:, :, None, None] >= 2)
+    basis = vectors * supported[..., None, :]  # [B, N-1, H, K, rank]
+    basis = F.pad(basis, (0, 0, 0, 0, 0, 0, 1, 0))  # dim 1 (chunks): zero basis for chunk 0
+    return basis[torch.arange(batch, device=keys.device)[:, None], token_chunk]
+
+
+def precondition_keys(k, written, alpha, chunk: int):
+    """k_hat ∝ (I - U diag(alpha) U^T)(unit(k) - k*), k [B, T, H, K], alpha [H, r] in (0, 1).
+
+    k* is the mean of the earlier written unit keys (with gradients); U comes from
+    causal_key_basis (detached). Keys of tokens that are not written are returned as is."""
+    unit = l2norm(k.float())
+    member = written[:, :, None, None].to(unit.dtype)
+    previous = (unit * member).cumsum(1) - unit * member
+    count = (written.long().cumsum(1) - written.long()).clamp(min=1)[:, :, None, None]
+    centered = unit - previous / count
+    if alpha.shape[-1]:
+        basis = causal_key_basis(unit.detach(), written, chunk, alpha.shape[-1])
+        coefficients = torch.einsum("bthkr,bthk->bthr", basis, centered) * alpha.float()
+        centered = centered - torch.einsum("bthkr,bthr->bthk", basis, coefficients)
+    corrected = l2norm(centered).to(k.dtype)
+    return torch.where(member.bool(), corrected, k)
 
 
 def window_mask(length: int, window: int, device) -> torch.Tensor:
@@ -268,14 +364,23 @@ class GDN2HybridAttention(nn.Module):
         else:  # gla: per-channel decay from a rank-16 projection, as in GLA
             projections = {"gk_proj": low_rank(width, GLA_GATE_RANK, True)}
             vectors = {}
-        # The sink layout adds the branches, so it has no mix.
-        if not config.use_sinks:
+        # The summed layouts (sinks, gated window) add the branches, so they have no mix.
+        self.summed = config.use_sinks or config.swa_gate
+        if not self.summed:
             vectors["mix"] = heads
+        if config.swa_gate:  # headwise gate on the window output, initialized in reset_new_parameters
+            setattr(self, f"{self.kind}_swa_gate", nn.Linear(hidden, heads, bias=True))
+            self.new("swa_gate")._lolcats_new = True
         for name, module in projections.items():
             setattr(self, f"{self.kind}_{name}", module)
             for linear in module.modules():
                 if isinstance(linear, nn.Linear):
                     linear._lolcats_new = True  # LolcatsGDN2ForCausalLM._init_weights leaves these alone
+        if config.key_precond:
+            if config.key_precond_rank > self.head_dim:
+                raise ValueError("key_precond_rank cannot exceed the head dimension")
+            if config.key_precond_rank:
+                vectors["precond_logit"] = (heads, config.key_precond_rank)
         for name, size in vectors.items():
             setattr(self, f"{self.kind}_{name}", nn.Parameter(torch.empty(size)))
             # Flag after registering: from_pretrained's empty-weight init (accelerate) re-creates
@@ -305,8 +410,14 @@ class GDN2HybridAttention(nn.Module):
             dt = torch.exp(torch.rand(dt_bias.shape, device=dt_bias.device)
                            * (math.log(0.1) - math.log(0.001)) + math.log(0.001)).clamp(min=1e-4)
             dt_bias.copy_(dt + torch.log(-torch.expm1(-dt)))
+        if "precond_logit" in self.new_vectors:
+            alpha = self.config.key_precond_alpha_init
+            self.new("precond_logit").fill_(math.log(alpha / (1 - alpha)))
         if "mix" in self.new_vectors:
             self.new("mix").fill_(self.config.mix_init)
+        if self.config.swa_gate:  # zero weight, bias swa_gate_init: the same gate for every token at the start
+            nn.init.zeros_(self.new("swa_gate").weight)
+            nn.init.constant_(self.new("swa_gate").bias, self.config.swa_gate_init)
 
     def gates(self, hidden_states):
         """The linear branch's gates, from the layer input. g is a log decay (<= 0).
@@ -335,9 +446,13 @@ class GDN2HybridAttention(nn.Module):
         gates = self.gates(hidden_states)
         if self.kind == "gla":
             q, k = (x.float().softmax(-1).to(x.dtype) for x in (q, k))  # Liger's GLA feature map
+        if self.config.key_precond:
+            rank = self.config.key_precond_rank
+            alpha = self.new("precond_logit").sigmoid() if rank else k.new_zeros(self.num_heads, 0)
+            k = precondition_keys(k, written, alpha, self.config.key_precond_chunk)
         k = k * keep
         unshift = None
-        if self.config.use_sinks:
+        if self.summed:
             # Query t reads S_{t-W}: tokens inside the window reach it only through softmax.
             q, unshift = delayed_read(q, self.window_size)
         q, k, v = (x.contiguous() for x in (q, k, v))
@@ -387,7 +502,10 @@ class GDN2HybridAttention(nn.Module):
 
         if self.config.ablate_gdn2:
             y_linear = torch.zeros_like(y_linear)
-        if self.config.use_sinks:
+        if self.config.swa_gate:
+            gate = self.new("swa_gate")(hidden_states).float().sigmoid()  # [B, T, H]
+            y_window = gate.transpose(1, 2)[..., None] * y_window
+        if self.summed:
             y_pred = y_window + y_linear
         else:
             mix = self.new("mix").float().sigmoid()[None, :, None, None]
@@ -415,7 +533,21 @@ class LolcatsGDN2DecoderLayer(LlamaDecoderLayer):
         self.self_attn = GDN2HybridAttention(config, layer_idx)
 
 
-class LolcatsGDN2Model(LlamaModel):
+class KeepNewInit:
+    """Llama's _init_weights for everything except the new parameters, which keep their own
+    initialization. Both the inner model and the LM need it: each runs post_init, and
+    transformers marks modules initialized after the first pass."""
+
+    def _init_weights(self, module):
+        if isinstance(module, GDN2HybridAttention):
+            module.reset_new_parameters()
+            return
+        if getattr(module, "_lolcats_new", False):
+            return
+        super()._init_weights(module)
+
+
+class LolcatsGDN2Model(KeepNewInit, LlamaModel):
     config_class = LolcatsGDN2Config
 
     def __init__(self, config: LolcatsGDN2Config):
@@ -424,7 +556,7 @@ class LolcatsGDN2Model(LlamaModel):
         self.post_init()
 
 
-class LolcatsGDN2ForCausalLM(LlamaForCausalLM):
+class LolcatsGDN2ForCausalLM(KeepNewInit, LlamaForCausalLM):
     config_class = LolcatsGDN2Config
     _no_split_modules = ["LolcatsGDN2DecoderLayer"]
 
@@ -432,16 +564,6 @@ class LolcatsGDN2ForCausalLM(LlamaForCausalLM):
         super().__init__(config)
         self.model = LolcatsGDN2Model(config)
         self.post_init()
-
-    def _init_weights(self, module):
-        # Leave the new parameters to reset_new_parameters; Llama's init would
-        # overwrite the decay parameterization of the gate projections.
-        if isinstance(module, GDN2HybridAttention):
-            module.reset_new_parameters()
-            return
-        if getattr(module, "_lolcats_new", False):
-            return
-        super()._init_weights(module)
 
     def reset_new_parameters(self) -> None:
         for module in self.modules():

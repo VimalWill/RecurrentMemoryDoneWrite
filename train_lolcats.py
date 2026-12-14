@@ -20,6 +20,13 @@ Hybrid layout (--attn gdn2, gdn or gla):
   --sinks   arXiv 2607.07706, Eq. 14: softmax over the first 8 tokens (sinks) and the
             last 56, plus the linear branch on the tokens between them, summed.
             --sink-size and --window change the 8 and 56.
+  --swa-gate  window output scaled by a headwise sigmoid gate of the layer input (starts
+            ≈ 0.95), added to the memory, which reads S_{t-W}; no mix. Without --sinks the
+            window keeps all 64 tokens. Trained in stage 1, frozen in stage 2.
+  --key-precond   (gdn2, gdn) delta-rule keys k_hat ∝ (I - U_r diag(alpha) U_r^T)(k - k*):
+            causally centered, top-r covariance directions suppressed by a learned
+            alpha (starts at 0.5). --precond-rank (default 4, as in the MQAR runs; 0 = centering only) and
+            --precond-chunk (default 64 written tokens) set r and the chunk size.
 Each layout gets its own folder: <output-dir>/<variant>/<config name>/, with variant
 e.g. gdn2, gdn2-sink8-w56, gla-sink8-w56, hedgehog. stage_2 starts from
 <output-dir>/<variant>/lolcats_at/best unless --base is given; pass the same --attn and
@@ -68,7 +75,10 @@ def load_model(attn: str, base: str, layout: dict | None = None):
         if trained:
             # A stage-1 hybrid: its layout is fixed, and the flags must agree with it.
             saved = {name: getattr(model_config, name) for name in layout}
-            relevant = list(layout) if layout["use_sinks"] else ["linear_attn", "qk_norm", "use_sinks", "window_size"]
+            ignored = set() if layout["use_sinks"] else {"sink_size"}
+            if not layout["key_precond"]:
+                ignored |= {"key_precond_rank", "key_precond_chunk"}
+            relevant = [name for name in layout if name not in ignored]
             if any(saved[name] != layout[name] for name in relevant):
                 raise ValueError(f"{base} was trained with {saved}, but the flags ask for {layout}")
         else:
@@ -223,6 +233,12 @@ def main() -> None:
     parser.add_argument("--max-steps", type=int, default=-1,
                         help="stop after this many optimizer steps (smoke runs); -1 runs the yaml's epochs")
     parser.add_argument("--eval-steps", type=int, default=200, help="validate every this many optimizer steps")
+    parser.add_argument("--swa-gate", action="store_true",
+                        help="hybrids: gate the window output headwise and add the memory (read at t-W); no mix")
+    parser.add_argument("--key-precond", action="store_true",
+                        help="gdn2/gdn: precondition the delta-rule keys (center + suppress top-r directions)")
+    parser.add_argument("--precond-rank", type=int, default=4, help="--key-precond: r (0 = centering only)")
+    parser.add_argument("--precond-chunk", type=int, default=64, help="--key-precond: chunk size in written tokens")
     parser.add_argument("--data-cache", type=Path,
                         default=Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")) / "datasets")
     args = parser.parse_args()
@@ -235,12 +251,22 @@ def main() -> None:
         window = args.window or (56 if args.sinks else 64)
         if window < 1 or args.sink_size < 1:
             parser.error("--window and --sink-size must be positive")
+        if args.key_precond and args.attn == "gla":
+            parser.error("--key-precond applies to the delta-rule branches (gdn2, gdn), not gla")
+        if args.precond_rank < 0 or args.precond_chunk < 1:
+            parser.error("--precond-rank must be >= 0 and --precond-chunk >= 1")
         layout = {"linear_attn": args.attn, "qk_norm": args.model == "qwen3", "use_sinks": args.sinks,
-                  "sink_size": args.sink_size, "window_size": window}
+                  "sink_size": args.sink_size, "window_size": window, "key_precond": args.key_precond,
+                  "key_precond_rank": args.precond_rank, "key_precond_chunk": args.precond_chunk,
+                  "swa_gate": args.swa_gate}
         variant = (f"{args.attn}-sink{args.sink_size}-w{window}" if args.sinks
                    else (args.attn if window == 64 else f"{args.attn}-w{window}"))
-    elif args.sinks or args.window or args.model != "llama3":
-        parser.error("--sinks, --window and --model qwen3 apply to --attn gdn2, gdn or gla only")
+        if args.swa_gate:
+            variant += "-og"
+        if args.key_precond:
+            variant += f"-kp{args.precond_rank}c{args.precond_chunk}"
+    elif args.sinks or args.window or args.model != "llama3" or args.key_precond or args.swa_gate:
+        parser.error("--sinks, --window, --swa-gate, --key-precond and --model qwen3 apply to --attn gdn2, gdn or gla only")
     if args.model != "llama3":
         variant = f"{args.model}-{variant}"
     output_dir = args.output_dir.resolve() / variant

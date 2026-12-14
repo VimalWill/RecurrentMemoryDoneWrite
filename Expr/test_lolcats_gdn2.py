@@ -16,7 +16,7 @@ from transformers import LlamaConfig, LlamaForCausalLM  # noqa: E402
 from transformers.models.llama.modeling_llama import LlamaRMSNorm, apply_rotary_pos_emb, repeat_kv  # noqa: E402
 
 from lolcats_gdn2 import LolcatsGDN2Config, LolcatsGDN2ForCausalLM, gdn2_reference  # noqa: E402
-from lolcats_gdn2.modeling import GDN2HybridAttention, l2norm  # noqa: E402
+from lolcats_gdn2.modeling import GDN2HybridAttention, l2norm, precondition_keys  # noqa: E402
 
 TINY = dict(vocab_size=97, hidden_size=64, intermediate_size=128, num_hidden_layers=2, num_attention_heads=4,
             num_key_value_heads=2, max_position_embeddings=256, rope_theta=500000.0)
@@ -471,6 +471,213 @@ class Qwen3QKNorm(unittest.TestCase):
                             self.assertGreater(parameter.grad.abs().sum().item(), 0, name)
                         else:
                             self.assertIsNone(parameter.grad, name)
+
+
+class KeyPreconditioning(unittest.TestCase):
+    """key_precond=True: k_hat ∝ (I - U_r diag(alpha) U_r^T)(k - k*), fed to the delta rule."""
+
+    @staticmethod
+    def per_token(k, written, alpha, chunk):
+        """The definition, one token at a time: mean of earlier written unit keys; U_r from the
+        centered covariance of the written keys in completed chunks before this token's chunk."""
+        batch, length, heads, dim = k.shape
+        unit = l2norm(k.double())
+        expected = k.double().clone()
+        for b in range(batch):
+            order = [t for t in range(length) if written[b, t]]
+            for position, t in enumerate(order):
+                earlier = unit[b, order[:position]]  # [n, H, K]
+                centered = unit[b, t] - (earlier.mean(0) if position else 0)
+                done = order[:(position // chunk) * chunk]  # tokens of completed earlier chunks
+                for h in range(heads):
+                    d = centered[h]
+                    if len(done) >= 2 and alpha.shape[-1]:
+                        x = unit[b, done, h]
+                        covariance = (x.T @ x) / len(done) - torch.outer(x.mean(0), x.mean(0))
+                        values, vectors = torch.linalg.eigh(covariance)
+                        values, vectors = values.flip(0), vectors.flip(1)
+                        for j in range(alpha.shape[-1]):
+                            if values[j] > max(values[0].item(), 1e-12) * 1e-6:
+                                u = vectors[:, j]
+                                d = d - alpha[h, j] * u * (u @ centered[h])
+                    expected[b, t, h] = d / torch.sqrt((d * d).sum() + 1e-6)
+        return expected
+
+    def test_batched_matches_per_token_definition(self):
+        torch.manual_seed(6)
+        k = torch.randn(2, 37, 3, 8) + 0.8  # shared mean, so centering matters
+        written = torch.rand(2, 37) > 0.2  # gaps play padding and sinks
+        written[1, :5] = False
+        alpha = torch.rand(3, 2)
+        for chunk in (4, 7, 64):
+            with self.subTest(chunk=chunk):
+                out = precondition_keys(k, written, alpha, chunk)
+                expected = self.per_token(k, written, alpha, chunk).float()
+                torch.testing.assert_close(out[written], expected[written], atol=1e-4, rtol=1e-4)
+                torch.testing.assert_close(out[~written], k[~written])  # untouched, zeroed later
+
+    def test_rank_zero_is_centering_only_and_first_chunk_is_not_projected(self):
+        torch.manual_seed(7)
+        k = torch.randn(1, 10, 2, 8) + 1.0
+        written = torch.ones(1, 10, dtype=torch.bool)
+        unit = l2norm(k)
+        mean = torch.cat([torch.zeros(1, 1, 2, 8), unit.cumsum(1)[:, :-1] / torch.arange(1, 10)[None, :, None, None]], 1)
+        centered_only = l2norm(unit - mean)
+        torch.testing.assert_close(precondition_keys(k, written, torch.zeros(2, 0), 4), centered_only,
+                                   atol=1e-5, rtol=1e-5)
+        with_basis = precondition_keys(k, written, torch.full((2, 2), 0.5), 4)
+        torch.testing.assert_close(with_basis[:, :4], centered_only[:, :4], atol=1e-5, rtol=1e-5)
+        self.assertFalse(torch.allclose(with_basis[:, 4:], centered_only[:, 4:], atol=1e-3))
+
+    def test_alpha_starts_at_half_and_trains_in_stage1(self):
+        for kind in ("gdn2", "gdn"):
+            for use_sinks in (False, True):
+                with self.subTest(kind=kind, use_sinks=use_sinks):
+                    _, hybrid, _, _ = tiny_pair(linear_attn=kind, use_sinks=use_sinks, sink_size=2, window=4,
+                                                key_precond=True, key_precond_chunk=4)
+                    logits = [m.new("precond_logit") for m in hybrid.modules() if isinstance(m, GDN2HybridAttention)]
+                    self.assertTrue(logits and all(torch.equal(x, torch.zeros_like(x)) for x in logits))
+                    hybrid.train()
+                    for name, parameter in hybrid.named_parameters():
+                        parameter.requires_grad = f".{kind}_" in name
+                    attentions = hybrid(torch.randint(0, 97, (2, 24)), output_attentions=True).attentions
+                    sum(torch.nn.functional.mse_loss(true, pred) for true, pred in attentions).backward()
+                    for name, parameter in hybrid.named_parameters():
+                        if f".{kind}_" in name:
+                            self.assertTrue(torch.isfinite(parameter.grad).all(), name)
+                            self.assertGreater(parameter.grad.abs().sum().item(), 0, name)
+                        else:
+                            self.assertIsNone(parameter.grad, name)
+
+    def test_causal_and_left_padding(self):
+        for use_sinks in (False, True):
+            with self.subTest(use_sinks=use_sinks):
+                _, hybrid, _, _ = tiny_pair(use_sinks=use_sinks, sink_size=2, window=4,
+                                            key_precond=True, key_precond_chunk=4)
+                ids = torch.randint(1, 97, (1, 20))
+                changed = ids.clone()
+                changed[:, 12:] = (changed[:, 12:] + 1) % 97
+                padded = torch.cat([torch.zeros(1, 5, dtype=torch.long), ids], 1)
+                mask = torch.cat([torch.zeros(1, 5, dtype=torch.long), torch.ones(1, 20, dtype=torch.long)], 1)
+                with torch.no_grad():
+                    plain = hybrid(ids).logits
+                    torch.testing.assert_close(hybrid(changed).logits[:, :12], plain[:, :12])
+                    torch.testing.assert_close(hybrid(padded, attention_mask=mask).logits[:, 5:], plain,
+                                               atol=1e-4, rtol=1e-4)
+
+    def test_flags_round_trip_and_gla_is_rejected(self):
+        _, hybrid, _, _ = tiny_pair(key_precond=True, key_precond_rank=1, key_precond_chunk=4)
+        ids = torch.randint(0, 97, (1, 16))
+        with tempfile.TemporaryDirectory() as directory:
+            hybrid.save_pretrained(directory)
+            again = LolcatsGDN2ForCausalLM.from_pretrained(directory)
+        self.assertEqual((again.config.key_precond, again.config.key_precond_rank, again.config.key_precond_chunk),
+                         (True, 1, 4))
+        with torch.no_grad():
+            torch.testing.assert_close(again(ids).logits, hybrid(ids).logits)
+        with self.assertRaises(ValueError):
+            LolcatsGDN2Config(**TINY, linear_attn="gla", key_precond=True)
+
+
+class GatedWindow(unittest.TestCase):
+    """swa_gate=True: y = sigmoid(W x + c) * window softmax + memory read of S_{: t-W}; no sinks, no mix."""
+    WINDOW = 4
+
+    def brute_force(self, kind, length=15, ablate_gdn2=False):
+        _, hybrid, _, _ = tiny_pair(window=self.WINDOW, swa_gate=True, linear_attn=kind, ablate_gdn2=ablate_gdn2)
+        layer = hybrid.model.layers[0].self_attn
+        torch.manual_seed(9)
+        with torch.no_grad():  # a gate that varies per token and head
+            layer.new("swa_gate").weight.normal_(std=0.3)
+        hidden = torch.randn(2, length, TINY["hidden_size"])
+        positions = torch.arange(length)[None]
+        cos, sin = layer.rotary_emb(hidden, positions)
+        with torch.no_grad():
+            y_pred = layer(hidden, position_ids=positions, position_embeddings=(cos, sin), output_attentions=True)[1][1]
+            heads, dim = layer.num_heads, layer.head_dim
+            q = layer.q_proj(hidden).view(2, length, heads, dim)
+            k = repeat_kv(layer.k_proj(hidden).view(2, length, -1, dim).transpose(1, 2), layer.num_key_value_groups)
+            v = repeat_kv(layer.v_proj(hidden).view(2, length, -1, dim).transpose(1, 2), layer.num_key_value_groups)
+            q_rope, k_rope = apply_rotary_pos_emb(q.transpose(1, 2), k, cos, sin)
+            gate = torch.sigmoid(hidden @ layer.new("swa_gate").weight.T + layer.new("swa_gate").bias)  # [B, T, H]
+            expected = torch.zeros_like(y_pred)
+            for t in range(length):
+                visible = list(range(max(0, t - self.WINDOW + 1), t + 1))
+                logits = torch.einsum("bhd,bhjd->bhj", q_rope[:, :, t], k_rope[:, :, visible]) * dim ** -0.5
+                expected[:, :, t] = gate[:, t, :, None] * torch.einsum("bhj,bhjd->bhd", logits.softmax(-1), v[:, :, visible])
+                last = t - self.WINDOW
+                if not ablate_gdn2 and last >= 0:
+                    span = list(range(0, last + 1))
+                    read = q[:, span].clone()
+                    read[:, -1] = q[:, t]
+                    out = classic_branch(kind, layer, hidden[:, span], read, k.transpose(1, 2)[:, span],
+                                         v.transpose(1, 2)[:, span])
+                    expected[:, :, t] += out[:, -1]
+        return y_pred, expected
+
+    def test_matches_brute_force(self):
+        for kind in ("gdn2", "gdn", "gla"):
+            for ablate_gdn2 in (False, True):
+                with self.subTest(kind=kind, ablate_gdn2=ablate_gdn2):
+                    torch.testing.assert_close(*self.brute_force(kind, ablate_gdn2=ablate_gdn2), atol=1e-5, rtol=1e-4)
+
+    def test_fresh_model_keeps_new_parameter_initialization(self):
+        """Llama's init (normal 0.02, zero bias) must not overwrite the new projections."""
+        hybrid = LolcatsGDN2ForCausalLM(LolcatsGDN2Config(**TINY, swa_gate=True, key_precond=True))
+        for layer in hybrid.model.layers:
+            attention = layer.self_attn
+            torch.testing.assert_close(attention.new("swa_gate").bias, torch.full((TINY["num_attention_heads"],), 3.0))
+            self.assertEqual(attention.new("swa_gate").weight.abs().max().item(), 0.0)
+            torch.testing.assert_close(attention.new("precond_logit"), torch.zeros_like(attention.new("precond_logit")))
+            first = attention.new("f_proj")[0].weight  # xavier, gain 2^-2.5: bound = gain * sqrt(6 / (fan_in + fan_out))
+            bound = 2 ** -2.5 * (6 / sum(first.shape)) ** 0.5
+            self.assertLessEqual(first.abs().max().item(), bound + 1e-6)
+            self.assertGreater(first.abs().max().item(), 0.5 * bound)
+
+    def test_gate_starts_at_init_and_there_is_no_mix(self):
+        _, hybrid, _, _ = tiny_pair(swa_gate=True)
+        self.assertFalse(any("_mix" in name for name, _ in hybrid.named_parameters()))
+        layer = hybrid.model.layers[0].self_attn
+        gate = layer.new("swa_gate")(torch.randn(2, 5, TINY["hidden_size"])).sigmoid()
+        torch.testing.assert_close(gate, torch.full_like(gate, torch.sigmoid(torch.tensor(3.0)).item()))
+
+    def test_gate_and_preconditioned_memory_train_in_stage1(self):
+        for kind in ("gdn2", "gdn"):
+            with self.subTest(kind=kind):
+                _, hybrid, _, _ = tiny_pair(linear_attn=kind, swa_gate=True, window=4, key_precond=True,
+                                            key_precond_chunk=4)
+                hybrid.train()
+                for name, parameter in hybrid.named_parameters():
+                    parameter.requires_grad = f".{kind}_" in name
+                attentions = hybrid(torch.randint(0, 97, (2, 24)), output_attentions=True).attentions
+                sum(torch.nn.functional.mse_loss(true, pred) for true, pred in attentions).backward()
+                names = [name for name, _ in hybrid.named_parameters()]
+                self.assertTrue(any("swa_gate" in name for name in names) and any("precond_logit" in name for name in names))
+                for name, parameter in hybrid.named_parameters():
+                    if f".{kind}_" in name:
+                        self.assertTrue(torch.isfinite(parameter.grad).all(), name)
+                        self.assertGreater(parameter.grad.abs().sum().item(), 0, name)
+                    else:
+                        self.assertIsNone(parameter.grad, name)
+
+    def test_causal_left_padding_and_round_trip(self):
+        _, hybrid, _, _ = tiny_pair(swa_gate=True, window=4, key_precond=True, key_precond_chunk=4)
+        with torch.no_grad():
+            for layer in hybrid.model.layers:
+                layer.self_attn.new("swa_gate").weight.normal_(std=0.3)
+        ids = torch.randint(1, 97, (1, 20))
+        changed = ids.clone()
+        changed[:, 12:] = (changed[:, 12:] + 1) % 97
+        padded = torch.cat([torch.zeros(1, 5, dtype=torch.long), ids], 1)
+        mask = torch.cat([torch.zeros(1, 5, dtype=torch.long), torch.ones(1, 20, dtype=torch.long)], 1)
+        with torch.no_grad(), tempfile.TemporaryDirectory() as directory:
+            plain = hybrid(ids).logits
+            torch.testing.assert_close(hybrid(changed).logits[:, :12], plain[:, :12])
+            torch.testing.assert_close(hybrid(padded, attention_mask=mask).logits[:, 5:], plain, atol=1e-4, rtol=1e-4)
+            hybrid.save_pretrained(directory)
+            again = LolcatsGDN2ForCausalLM.from_pretrained(directory)
+            self.assertTrue(again.config.swa_gate)
+            torch.testing.assert_close(again(ids).logits, plain)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA and the GDN-2 Triton kernel")
