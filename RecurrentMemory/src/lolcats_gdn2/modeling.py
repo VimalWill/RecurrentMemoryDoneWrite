@@ -128,6 +128,7 @@ from transformers.models.llama.modeling_llama import (
 LINEAR_ATTNS = ("gdn2", "gdn", "gla")
 GLA_GATE_RANK = 16  # GLA's low-rank gate width
 GLA_GATE_NORMALIZER = 16  # GLA's log-decay divisor
+TOP_EIGEN_ITERATIONS = 16  # subspace iterations for the key covariance's top directions
 
 
 class LolcatsGDN2Config(LlamaConfig):
@@ -224,6 +225,44 @@ def gla(q, k, v, g):
     return gdn2_reference(q, k, v, g, torch.zeros_like(q), torch.ones_like(v), 1.0).to(v.dtype)
 
 
+def orthonormalize(x):
+    """Orthonormal columns spanning those of x [..., K, p]: Gram-Schmidt, each column projected
+    twice (one fp32 pass loses orthogonality). Batched; torch.linalg.qr is not on the GPU."""
+    columns = []
+    for column in x.unbind(-1):
+        column = column[..., None]
+        column = column / column.norm(dim=-2, keepdim=True).clamp(min=1e-30)
+        if columns:
+            previous = torch.cat(columns, -1)
+            for _ in range(2):
+                column = column - previous @ (previous.mT @ column)
+                column = column / column.norm(dim=-2, keepdim=True).clamp(min=1e-30)
+        columns.append(column)
+    return torch.cat(columns, -1)
+
+
+def top_eigenvectors(covariance, rank: int, iterations: int = TOP_EIGEN_ITERATIONS):
+    """The `rank` largest eigenvalues [..., rank] (descending) and eigenvectors [..., K, rank] of
+    symmetric positive semidefinite matrices [..., K, K].
+
+    torch 2.7 batches eigh on the GPU only up to 32 x 32 and solves larger matrices one call at
+    a time (480 per layer for 1024 tokens of Llama-3.1-8B). Larger ones therefore use subspace
+    iteration on 2 * rank directions from a fixed start, then eigh of the small projected matrix."""
+    dim, width = covariance.shape[-1], 2 * rank
+    if dim <= 32 or width > 32:
+        values, vectors = torch.linalg.eigh(covariance)
+    else:
+        generator = torch.Generator(device=covariance.device).manual_seed(0)  # global RNG untouched
+        start = torch.randn(dim, width, device=covariance.device, dtype=covariance.dtype, generator=generator)
+        basis = orthonormalize(covariance @ start)
+        for _ in range(iterations):
+            basis = orthonormalize(covariance @ basis)
+        projected = basis.mT @ covariance @ basis
+        values, vectors = torch.linalg.eigh((projected + projected.mT) / 2)
+        vectors = basis @ vectors
+    return values.flip(-1)[..., :rank], vectors.flip(-1)[..., :rank]
+
+
 @torch.no_grad()
 def causal_key_basis(keys, written, chunk: int, rank: int):
     """U [B, T, H, K, rank] for every token: the top-`rank` eigenvectors (largest first) of
@@ -251,8 +290,7 @@ def causal_key_basis(keys, written, chunk: int, rank: int):
     n = count[:, :, None, None].clamp(min=1)
     mean = first / n
     covariance = second / n[..., None] - mean[..., :, None] * mean[..., None, :]
-    values, vectors = torch.linalg.eigh(covariance)
-    values, vectors = values.flip(-1)[..., :rank], vectors.flip(-1)[..., :rank]
+    values, vectors = top_eigenvectors(covariance, rank)
     supported = (values > values[..., :1].clamp(min=1e-12) * 1e-6) & (count[:, :, None, None] >= 2)
     basis = vectors * supported[..., None, :]  # [B, N-1, H, K, rank]
     basis = F.pad(basis, (0, 0, 0, 0, 0, 0, 1, 0))  # dim 1 (chunks): zero basis for chunk 0
