@@ -10,6 +10,8 @@ import torch.nn as nn
 from einops import rearrange
 from fla.modules import FusedRMSNormGated
 
+from .key_centering import build_key_transform
+
 _SUPPORTED_HEAD_DIMS = (64, 128)
 _OMEGA_MIN = 0.0
 _R_MIN = 0.01
@@ -114,6 +116,12 @@ class DiagonalKalmanDeltaNetwork(nn.Module):
         info_scale: float | None = None,
         norm_eps: float = 1e-5,
         layer_idx: int | None = None,
+        center_keys: bool = False,
+        top_r_mode: str | None = None,
+        top_r_rank: int = 4,
+        top_r_x: float = 2.0,
+        top_r_chunk: int = 64,
+        top_r_alpha0: float = 0.02,
     ) -> None:
         for name, value in (
             ("hidden_size", hidden_size),
@@ -173,6 +181,9 @@ class DiagonalKalmanDeltaNetwork(nn.Module):
         self.key_dim = self.num_heads * self.head_k_dim
         self.value_dim = self.num_v_heads * self.head_v_dim
         self.layer_idx = layer_idx
+        self.key_transform = build_key_transform(
+            num_heads, head_dim, center_keys, top_r_mode, top_r_rank, top_r_x, top_r_chunk, top_r_alpha0
+        )
         self.gate_dim = self.num_v_heads * self.head_k_dim
         self.omega_min = resolved_omega_min
         self.r_min = resolved_r_min
@@ -312,6 +323,12 @@ class DiagonalKalmanDeltaNetwork(nn.Module):
         )
         v = rearrange(v, "... (h d) -> ... h d", d=self.head_v_dim)
 
+        if self.key_transform is not None:
+            # Before normalization, so the gain key and the memory key stay the same
+            # vector. Transforming only the memory key makes kappa (from the gain key)
+            # and the erase direction disagree; I - kappa k^T then expands the state
+            # and training diverges to NaN.
+            k = self.key_transform(k)
         q_memory, k_gain, k_memory = _diag_kdn_normalize(q, k)
         g_cumsum, alpha, omega, r, initial_precision = (
             _diag_kdn_frontend_precumsum_paired(

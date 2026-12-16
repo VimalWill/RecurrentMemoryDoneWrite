@@ -39,6 +39,7 @@ from fla.layers.utils import get_layer_cache, get_unpad_data, index_first_axis, 
 from fla.modules import FusedRMSNormSwishGate, ShortConvolution
 
 from .gdn2_ops.chunk_gdn2 import chunk_gdn2
+from .key_centering import build_key_transform
 from .gdn2_ops.fused_recurrent_gdn2 import fused_recurrent_gdn2
 
 if TYPE_CHECKING:
@@ -110,6 +111,12 @@ class GatedDeltaNet2(nn.Module):
         conv_bias: bool = False,
         layer_idx: int = None,
         norm_eps: float = 1e-5,
+        center_keys: bool = False,
+        top_r_mode: str | None = None,
+        top_r_rank: int = 4,
+        top_r_x: float = 2.0,
+        top_r_chunk: int = 64,
+        top_r_alpha0: float = 0.02,
         **kwargs,
     ) -> GatedDeltaNet2:
         super().__init__()
@@ -132,6 +139,9 @@ class GatedDeltaNet2(nn.Module):
         self.key_dim = int(self.num_heads * self.head_k_dim)
         self.value_dim = int(self.num_v_heads * self.head_v_dim)
         self.layer_idx = layer_idx
+        self.key_transform = build_key_transform(
+            num_heads, head_dim, center_keys, top_r_mode, top_r_rank, top_r_x, top_r_chunk, top_r_alpha0
+        )
 
         # Consistency check: Ensure expand_v produces integer values
         if not math.isclose(self.num_v_heads * self.head_dim * expand_v, self.value_dim, rel_tol=1e-5):
@@ -325,6 +335,10 @@ class GatedDeltaNet2(nn.Module):
         v = rearrange(v, "... (h d) -> ... h d", d=self.head_v_dim)
         b = rearrange(b, "... (h d) -> ... h d", d=self.head_k_dim)
         w = rearrange(w, "... (h d) -> ... h d", d=self.head_v_dim)
+        if self.key_transform is not None:
+            if last_state is not None or cu_seqlens is not None:
+                raise NotImplementedError("the key transform supports only full fixed-length sequences")
+            k = self.key_transform(k)
 
         # Grouped value attention: when there are more value heads than key
         # heads, replicate the key-side tensors across each value-head group.

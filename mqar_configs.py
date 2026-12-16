@@ -10,6 +10,8 @@ The KDN kernels accept only d_k in {64, 128}, so each H gives two memory sizes.
 
 Environment: MQAR_MIXERS, MQAR_EPOCHS, MQAR_LRS, MQAR_HEADS, MQAR_HEAD_DIMS
 (comma-separated filters), MQAR_CACHE_DIR, WANDB_PROJECT, WANDB_ENTITY.
+Key transform: MQAR_CENTER_KEYS=1, then optionally MQAR_TOPR=remove|shrink|damp|suppress
+with MQAR_TOPR_RANK (4), MQAR_TOPR_X (2) and MQAR_TOPR_CHUNK (64).
 """
 import os
 import uuid
@@ -65,7 +67,29 @@ def _make_model(mixer_name, heads, head_dim):
         name="zoology.mixers.base_conv.BaseConv",
         kwargs={"l_max": 1024, "kernel_size": 3, "implicit_long_conv": True},
     )
-    mixer = dict(name=MIXERS[mixer_name], kwargs={"num_heads": heads, "head_dim": head_dim})
+    mixer_kwargs = {"num_heads": heads, "head_dim": head_dim}
+    center = os.environ.get("MQAR_CENTER_KEYS") == "1"
+    suffix = ""
+    if center:
+        mixer_kwargs["center_keys"] = True
+        suffix = "-ck"
+    # Top-r arm on top of centering (LinearAttn/key_centering.py): remove (D=0),
+    # shrink (D=I/x) or damp (learned D in [1/x, x]).
+    top_r = os.environ.get("MQAR_TOPR")
+    if top_r:
+        if not center:
+            raise ValueError("MQAR_TOPR requires MQAR_CENTER_KEYS=1")
+        rank = int(os.environ.get("MQAR_TOPR_RANK", 4))
+        bound = float(os.environ.get("MQAR_TOPR_X", 2.0))
+        chunk = int(os.environ.get("MQAR_TOPR_CHUNK", 64))
+        mixer_kwargs.update(top_r_mode=top_r, top_r_rank=rank, top_r_x=bound, top_r_chunk=chunk)
+        suffix += f"-{top_r}{rank}" + (f"x{bound:g}" if top_r in ("shrink", "damp") else "")
+        # Learned suppression (Eq. 6): starting alpha; the default 0.02 keeps the old run names.
+        alpha0 = os.environ.get("MQAR_TOPR_ALPHA0")
+        if top_r == "suppress" and alpha0 is not None:
+            mixer_kwargs.update(top_r_alpha0=float(alpha0))
+            suffix += f"a{float(alpha0):g}"
+    mixer = dict(name=MIXERS[mixer_name], kwargs=mixer_kwargs)
     return ModelConfig(
         block_type="TransformerBlock",
         d_model=d_model,
@@ -74,7 +98,7 @@ def _make_model(mixer_name, heads, head_dim):
         state_mixer=ModuleConfig(name="torch.nn.Identity", kwargs={}),
         vocab_size=VOCAB_SIZE,
         max_position_embeddings=0,
-        name=f"{mixer_name}-h{heads}-d{head_dim}-m{memory}",
+        name=f"{mixer_name}-h{heads}-d{head_dim}-m{memory}{suffix}",
     )
 
 

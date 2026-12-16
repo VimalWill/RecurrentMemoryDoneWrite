@@ -17,6 +17,7 @@ from torch.nn import functional as F
 from fla.layers.utils import get_layer_cache, get_unpad_data, index_first_axis, pad_input, update_layer_cache
 from fla.modules import FusedRMSNormGated, RMSNorm, ShortConvolution
 from fla.modules.l2norm import l2_norm
+from .key_centering import build_key_transform
 from .mesa_net_ops import chunk_mesa_net, mesa_net_decoding_one_step
 
 if TYPE_CHECKING:
@@ -71,6 +72,12 @@ class MesaNet(nn.Module):
         lambda_lower_bound: float = 0.25,
         max_cg_step_training: int = 30,
         max_cg_step_decoding: int = 30,
+        center_keys: bool = False,
+        top_r_mode: str | None = None,
+        top_r_rank: int = 4,
+        top_r_x: float = 2.0,
+        top_r_chunk: int = 64,
+        top_r_alpha0: float = 0.02,
         **kwargs,
     ) -> MesaNet:
         super().__init__()
@@ -91,6 +98,10 @@ class MesaNet(nn.Module):
         self.lambda_lower_bound = lambda_lower_bound
         self.max_cg_step_training = max_cg_step_training
         self.max_cg_step_decoding = max_cg_step_decoding
+        self.center_keys = bool(center_keys)
+        self.key_transform = build_key_transform(
+            num_heads, head_dim, center_keys, top_r_mode, top_r_rank, top_r_x, top_r_chunk, top_r_alpha0
+        )
 
         self.q_proj = nn.Linear(hidden_size, self.key_dim, bias=False)
         self.k_proj = nn.Linear(hidden_size, self.key_dim, bias=False)
@@ -168,6 +179,10 @@ class MesaNet(nn.Module):
 
         q, k = map(lambda x: rearrange(x, '... (h d) -> ... h d', d=self.head_k_dim), (q, k))
         v = rearrange(v, '... (h d) -> ... h d', d=self.head_v_dim)
+        if self.key_transform is not None:
+            if last_state is not None or cu_seqlens is not None:
+                raise NotImplementedError("center_keys supports only full fixed-length sequences")
+            k = self.key_transform(k)
         beta = self.b_proj(hidden_states).float().sigmoid()
         g = F.logsigmoid(self.a_proj(hidden_states).float())
         lamb = F.softplus(self.lambda_params.float()) + self.lambda_lower_bound
