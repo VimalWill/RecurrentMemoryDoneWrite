@@ -680,6 +680,117 @@ class GatedWindow(unittest.TestCase):
             torch.testing.assert_close(again(ids).logits, plain)
 
 
+class SinkAndBlend(unittest.TestCase):
+    """attn_sink=True: a learned logit in the window softmax's denominator. blend_gate=True:
+    y = g * memory read of S_{: t} + (1 - g) * window, g = sigmoid(W x + c) headwise; no mix."""
+    WINDOW = 4
+
+    def brute_force(self, kind, attn_sink=True, ablate_gdn2=False, length=13):
+        _, hybrid, _, _ = tiny_pair(window=self.WINDOW, linear_attn=kind, attn_sink=attn_sink, blend_gate=True,
+                                    ablate_gdn2=ablate_gdn2)
+        layer = hybrid.model.layers[0].self_attn
+        torch.manual_seed(11)
+        with torch.no_grad():  # a gate that varies per token and head, and a different sink per head
+            layer.new("blend_gate").weight.normal_(std=0.3)
+            if attn_sink:
+                layer.new("attn_sink").copy_(torch.tensor([-2.0, 0.0, 1.0, 3.0]))
+        hidden = torch.randn(2, length, TINY["hidden_size"])
+        positions = torch.arange(length)[None]
+        cos, sin = layer.rotary_emb(hidden, positions)
+        with torch.no_grad():
+            y_pred = layer(hidden, position_ids=positions, position_embeddings=(cos, sin), output_attentions=True)[1][1]
+            heads, dim = layer.num_heads, layer.head_dim
+            q = layer.q_proj(hidden).view(2, length, heads, dim)
+            k = repeat_kv(layer.k_proj(hidden).view(2, length, -1, dim).transpose(1, 2), layer.num_key_value_groups)
+            v = repeat_kv(layer.v_proj(hidden).view(2, length, -1, dim).transpose(1, 2), layer.num_key_value_groups)
+            q_rope, k_rope = apply_rotary_pos_emb(q.transpose(1, 2), k, cos, sin)
+            gate = torch.sigmoid(hidden @ layer.new("blend_gate").weight.T + layer.new("blend_gate").bias)  # [B, T, H]
+            memory = classic_branch(kind, layer, hidden, q, k.transpose(1, 2), v.transpose(1, 2))  # [B, T, H, D]
+            expected = torch.zeros_like(y_pred)
+            for t in range(length):
+                visible = list(range(max(0, t - self.WINDOW + 1), t + 1))
+                scores = torch.einsum("bhd,bhjd->bhj", q_rope[:, :, t], k_rope[:, :, visible]).mul(dim ** -0.5).exp()
+                denominator = scores.sum(-1, keepdim=True)
+                if attn_sink:
+                    denominator = denominator + layer.new("attn_sink").exp()[None, :, None]
+                window = torch.einsum("bhj,bhjd->bhd", scores / denominator, v[:, :, visible])
+                read = torch.zeros_like(window) if ablate_gdn2 else memory[:, t]
+                expected[:, :, t] = gate[:, t, :, None] * read + (1 - gate[:, t, :, None]) * window
+        return y_pred, expected
+
+    def test_matches_brute_force(self):
+        for kind in ("gdn2", "gdn", "gla"):
+            for attn_sink in (True, False):
+                with self.subTest(kind=kind, attn_sink=attn_sink):
+                    torch.testing.assert_close(*self.brute_force(kind, attn_sink), atol=1e-5, rtol=1e-4)
+        torch.testing.assert_close(*self.brute_force("gdn2", ablate_gdn2=True), atol=1e-5, rtol=1e-4)
+
+    def test_sink_lowers_the_window_weights_and_works_with_token_sinks(self):
+        from lolcats_gdn2.modeling import softmax_attention
+        torch.manual_seed(12)
+        q, k, v = (torch.randn(1, 2, 6, 4) for _ in range(3))
+        plain = softmax_attention(q, k, torch.eye(6).expand(1, 2, 6, 6), None)  # v = I: the weights themselves
+        sunk = softmax_attention(q, k, torch.eye(6).expand(1, 2, 6, 6), None, sink=torch.tensor([0.0, -50.0]))
+        torch.testing.assert_close(plain.sum(-1), torch.ones(1, 2, 6))
+        self.assertTrue((sunk[:, 0].sum(-1) < 1 - 1e-3).all())
+        torch.testing.assert_close(sunk[:, 1], plain[:, 1])  # a very negative sink is plain softmax
+        _, hybrid, _, _ = tiny_pair(window=4, use_sinks=True, sink_size=2, attn_sink=True)
+        names = [name for name, _ in hybrid.named_parameters()]
+        self.assertTrue(any("attn_sink" in name for name in names) and not any("_mix" in name for name in names))
+        self.assertTrue(torch.isfinite(hybrid(torch.randint(0, 97, (1, 12))).logits).all())
+
+    def test_initialization_and_no_mix(self):
+        hybrid = LolcatsGDN2ForCausalLM(LolcatsGDN2Config(**TINY, attn_sink=True, blend_gate=True))
+        self.assertFalse(any("_mix" in name for name, _ in hybrid.named_parameters()))
+        layer = hybrid.model.layers[0].self_attn
+        torch.testing.assert_close(layer.new("attn_sink"), torch.zeros(TINY["num_attention_heads"]))
+        self.assertEqual(layer.new("blend_gate").weight.abs().max().item(), 0.0)
+        gate = layer.new("blend_gate")(torch.randn(2, 5, TINY["hidden_size"])).sigmoid()
+        torch.testing.assert_close(gate, torch.full_like(gate, 0.5))
+        with self.assertRaises(ValueError):
+            LolcatsGDN2Config(**TINY, blend_gate=True, swa_gate=True)
+        with self.assertRaises(ValueError):
+            LolcatsGDN2Config(**TINY, blend_gate=True, use_sinks=True)
+
+    def test_sink_and_gate_train_in_stage1(self):
+        for kind in ("gdn2", "gdn", "gla"):
+            with self.subTest(kind=kind):
+                _, hybrid, _, _ = tiny_pair(linear_attn=kind, window=4, attn_sink=True, blend_gate=True)
+                hybrid.train()
+                for name, parameter in hybrid.named_parameters():
+                    parameter.requires_grad = f".{kind}_" in name
+                attentions = hybrid(torch.randint(0, 97, (2, 16)), output_attentions=True).attentions
+                sum(torch.nn.functional.mse_loss(true, pred) for true, pred in attentions).backward()
+                names = [name for name, _ in hybrid.named_parameters()]
+                self.assertTrue(any("attn_sink" in name for name in names) and any("blend_gate" in name for name in names))
+                for name, parameter in hybrid.named_parameters():
+                    if f".{kind}_" in name:
+                        self.assertTrue(torch.isfinite(parameter.grad).all(), name)
+                        self.assertGreater(parameter.grad.abs().sum().item(), 0, name)
+                    else:
+                        self.assertIsNone(parameter.grad, name)
+
+    def test_causal_left_padding_and_round_trip(self):
+        _, hybrid, _, _ = tiny_pair(window=4, attn_sink=True, blend_gate=True)
+        with torch.no_grad():
+            for layer in hybrid.model.layers:
+                layer.self_attn.new("blend_gate").weight.normal_(std=0.3)
+                layer.self_attn.new("attn_sink").normal_()
+        ids = torch.randint(1, 97, (1, 20))
+        changed = ids.clone()
+        changed[:, 12:] = (changed[:, 12:] + 1) % 97
+        padded = torch.cat([torch.zeros(1, 5, dtype=torch.long), ids], 1)
+        mask = torch.cat([torch.zeros(1, 5, dtype=torch.long), torch.ones(1, 20, dtype=torch.long)], 1)
+        with torch.no_grad(), tempfile.TemporaryDirectory() as directory:
+            plain = hybrid(ids).logits
+            torch.testing.assert_close(hybrid(changed).logits[:, :12], plain[:, :12])
+            torch.testing.assert_close(hybrid(padded, attention_mask=mask).logits[:, 5:], plain, atol=1e-4, rtol=1e-4)
+            hybrid.save_pretrained(directory)
+            again = LolcatsGDN2ForCausalLM.from_pretrained(directory)
+            self.assertTrue(again.config.attn_sink and again.config.blend_gate)
+            torch.testing.assert_close(again(ids).logits, plain)
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA and the GDN-2 Triton kernel")
 class KernelParity(unittest.TestCase):
     def test_kernel_matches_reference(self):

@@ -23,6 +23,11 @@ Hybrid layout (--attn gdn2, gdn or gla):
   --swa-gate  window output scaled by a headwise sigmoid gate of the layer input (starts
             ≈ 0.95), added to the memory, which reads S_{t-W}; no mix. Without --sinks the
             window keeps all 64 tokens. Trained in stage 1, frozen in stage 2.
+  --attn-sink  a learned logit per head in the window softmax's denominator (a key with a
+            zero value; starts at 0), with any layout. Trained in stage 1, frozen in stage 2.
+  --blend-gate  y = g * memory + (1 - g) * window with g = sigmoid(W x + c) headwise (starts
+            at 0.5) in place of the fixed mix; not with --sinks or --swa-gate. With
+            --attn-sink: o = g o_mem + (1 - g) o_swa+sink. Trained in stage 1, frozen in stage 2.
   --key-precond   (gdn2, gdn) delta-rule keys k_hat ∝ (I - U_r diag(alpha) U_r^T)(k - k*):
             causally centered, top-r covariance directions suppressed by a learned
             alpha (starts at 0.5). --precond-rank (default 4, as in the MQAR runs; 0 = centering only) and
@@ -235,6 +240,10 @@ def main() -> None:
     parser.add_argument("--eval-steps", type=int, default=200, help="validate every this many optimizer steps")
     parser.add_argument("--swa-gate", action="store_true",
                         help="hybrids: gate the window output headwise and add the memory (read at t-W); no mix")
+    parser.add_argument("--attn-sink", action="store_true",
+                        help="hybrids: learned per-head sink logit in the window softmax's denominator")
+    parser.add_argument("--blend-gate", action="store_true",
+                        help="hybrids: y = g * memory + (1 - g) * window, g headwise from the input; replaces the mix")
     parser.add_argument("--key-precond", action="store_true",
                         help="gdn2/gdn: precondition the delta-rule keys (center + suppress top-r directions)")
     parser.add_argument("--precond-rank", type=int, default=4, help="--key-precond: r (0 = centering only)")
@@ -253,20 +262,28 @@ def main() -> None:
             parser.error("--window and --sink-size must be positive")
         if args.key_precond and args.attn == "gla":
             parser.error("--key-precond applies to the delta-rule branches (gdn2, gdn), not gla")
+        if args.blend_gate and (args.sinks or args.swa_gate):
+            parser.error("--blend-gate replaces the mix; --sinks and --swa-gate add the branches instead")
         if args.precond_rank < 0 or args.precond_chunk < 1:
             parser.error("--precond-rank must be >= 0 and --precond-chunk >= 1")
         layout = {"linear_attn": args.attn, "qk_norm": args.model == "qwen3", "use_sinks": args.sinks,
                   "sink_size": args.sink_size, "window_size": window, "key_precond": args.key_precond,
                   "key_precond_rank": args.precond_rank, "key_precond_chunk": args.precond_chunk,
-                  "swa_gate": args.swa_gate}
+                  "swa_gate": args.swa_gate, "attn_sink": args.attn_sink, "blend_gate": args.blend_gate}
         variant = (f"{args.attn}-sink{args.sink_size}-w{window}" if args.sinks
                    else (args.attn if window == 64 else f"{args.attn}-w{window}"))
         if args.swa_gate:
             variant += "-og"
+        if args.attn_sink:
+            variant += "-as"
+        if args.blend_gate:
+            variant += "-bg"
         if args.key_precond:
             variant += f"-kp{args.precond_rank}c{args.precond_chunk}"
-    elif args.sinks or args.window or args.model != "llama3" or args.key_precond or args.swa_gate:
-        parser.error("--sinks, --window, --swa-gate, --key-precond and --model qwen3 apply to --attn gdn2, gdn or gla only")
+    elif (args.sinks or args.window or args.model != "llama3" or args.key_precond or args.swa_gate
+          or args.attn_sink or args.blend_gate):
+        parser.error("--sinks, --window, --swa-gate, --attn-sink, --blend-gate, --key-precond and --model qwen3 "
+                     "apply to --attn gdn2, gdn or gla only")
     if args.model != "llama3":
         variant = f"{args.model}-{variant}"
     output_dir = args.output_dir.resolve() / variant

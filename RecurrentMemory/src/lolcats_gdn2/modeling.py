@@ -78,6 +78,23 @@ Gated window (swa_gate=True), a sink-free variant of the summed layout:
   memory; evaluate with ablate_gdn2 to see whether the memory is used. With
   use_sinks=True as well, the gate scales the sinks + window softmax.
 
+Attention sink (attn_sink=True), usable with any layout: a learned logit s_h per head
+joins the window softmax's denominator only, as a key whose value is zero:
+
+    SWA_W(t) = sum_j exp(l_tj) v_j / (sum_j exp(l_tj) + exp(s_h))
+
+  so a head can put less than all of its weight on the window. s_h starts at
+  attn_sink_init = 0 (softmax off by one). With use_sinks=True the sink tokens stay in
+  the softmax and the learned sink is added on top.
+
+Blend gate (blend_gate=True), in place of the fixed mix; not with use_sinks or swa_gate:
+
+    y_t = g_t * read of S_{: t} by q_t  +  (1 - g_t) * SWA_W(t),   g_t = sigmoid(W x_t + c)
+
+  g is headwise, from the layer input. As in the mix layout the memory writes every
+  real token and is read at t. W starts at 0 and c at blend_gate_init = 0 (g = 0.5,
+  like mix_init = 0). With attn_sink=True this is o = g o_mem + (1 - g) o_swa+sink.
+
 Key preconditioning (key_precond=True; gdn2 and gdn only). The delta-rule branch is
 given corrected keys in place of k, in both its prediction and its write; the
 recurrence and kernel are unchanged:
@@ -139,7 +156,9 @@ class LolcatsGDN2Config(LlamaConfig):
                  ablate_sinks: bool = False, ablate_gdn2: bool = False, linear_attn: str = "gdn2",
                  qk_norm: bool = False, key_precond: bool = False, key_precond_rank: int = 4,
                  key_precond_chunk: int = 64, key_precond_alpha_init: float = 0.5,
-                 swa_gate: bool = False, swa_gate_init: float = 3.0, **kwargs):
+                 swa_gate: bool = False, swa_gate_init: float = 3.0, attn_sink: bool = False,
+                 attn_sink_init: float = 0.0, blend_gate: bool = False, blend_gate_init: float = 0.0,
+                 **kwargs):
         if window_size < 1 or (use_sinks and sink_size < 1):
             raise ValueError("window_size and sink_size must be positive")
         if linear_attn not in LINEAR_ATTNS:
@@ -160,6 +179,12 @@ class LolcatsGDN2Config(LlamaConfig):
             raise ValueError("key_precond needs rank >= 0, chunk >= 1 and 0 < alpha_init < 1")
         self.swa_gate = swa_gate  # headwise sigmoid gate on the window output; summed layout, no sinks needed
         self.swa_gate_init = swa_gate_init  # gate bias at the start; sigmoid(3) ≈ 0.95
+        if blend_gate and (use_sinks or swa_gate):
+            raise ValueError("blend_gate replaces the mix; use_sinks and swa_gate add the branches instead")
+        self.attn_sink = attn_sink  # learned per-head logit in the window softmax's denominator
+        self.attn_sink_init = attn_sink_init  # its start; 0 gives softmax off by one
+        self.blend_gate = blend_gate  # y = g * memory + (1 - g) * window, g headwise from the input
+        self.blend_gate_init = blend_gate_init  # gate bias at the start; 0 gives g = 0.5
         self.key_precond = key_precond  # delta-rule keys: centered, top-r directions suppressed
         self.key_precond_rank = key_precond_rank
         self.key_precond_chunk = key_precond_chunk
@@ -352,14 +377,20 @@ def delayed_read(q, delay: int) -> tuple[torch.Tensor, callable]:
     return shifted, unshift
 
 
-def softmax_attention(q, k, v, additive_mask, allowed=None):
-    """softmax(q k^T / sqrt(d) + mask) v in fp32; q, k, v [B, H, T, D]."""
+def softmax_attention(q, k, v, additive_mask, allowed=None, sink=None):
+    """softmax(q k^T / sqrt(d) + mask) v in fp32; q, k, v [B, H, T, D]. sink [H]: a logit per head
+    added to the denominator only (a key with a zero value), so the weights sum to less than 1."""
     logits = torch.einsum("bhmd,bhnd->bhmn", q.float(), k.float()) * q.shape[-1] ** -0.5
     if additive_mask is not None:
         logits = logits + additive_mask[..., : k.shape[-2]].float()
     if allowed is not None:
         logits = logits.masked_fill(~allowed, torch.finfo(logits.dtype).min)
-    return torch.einsum("bhmn,bhnd->bhmd", logits.softmax(-1), v.float())
+    if sink is None:
+        weights = logits.softmax(-1)
+    else:
+        column = sink.float()[None, :, None, None].expand(*logits.shape[:-1], 1)
+        weights = torch.cat([logits, column], -1).softmax(-1)[..., :-1]
+    return torch.einsum("bhmn,bhnd->bhmd", weights, v.float())
 
 
 class GDN2HybridAttention(nn.Module):
@@ -404,8 +435,13 @@ class GDN2HybridAttention(nn.Module):
             vectors = {}
         # The summed layouts (sinks, gated window) add the branches, so they have no mix.
         self.summed = config.use_sinks or config.swa_gate
-        if not self.summed:
+        if not self.summed and not config.blend_gate:
             vectors["mix"] = heads
+        if config.attn_sink:
+            vectors["attn_sink"] = heads
+        if config.blend_gate:  # headwise memory share, initialized in reset_new_parameters
+            setattr(self, f"{self.kind}_blend_gate", nn.Linear(hidden, heads, bias=True))
+            self.new("blend_gate")._lolcats_new = True
         if config.swa_gate:  # headwise gate on the window output, initialized in reset_new_parameters
             setattr(self, f"{self.kind}_swa_gate", nn.Linear(hidden, heads, bias=True))
             self.new("swa_gate")._lolcats_new = True
@@ -456,6 +492,11 @@ class GDN2HybridAttention(nn.Module):
         if self.config.swa_gate:  # zero weight, bias swa_gate_init: the same gate for every token at the start
             nn.init.zeros_(self.new("swa_gate").weight)
             nn.init.constant_(self.new("swa_gate").bias, self.config.swa_gate_init)
+        if "attn_sink" in self.new_vectors:
+            self.new("attn_sink").fill_(self.config.attn_sink_init)
+        if self.config.blend_gate:  # zero weight, bias blend_gate_init: the same g for every token at the start
+            nn.init.zeros_(self.new("blend_gate").weight)
+            nn.init.constant_(self.new("blend_gate").bias, self.config.blend_gate_init)
 
     def gates(self, hidden_states):
         """The linear branch's gates, from the layer input. g is a log decay (<= 0).
@@ -533,7 +574,8 @@ class GDN2HybridAttention(nn.Module):
             sinks = sink_tokens(real, self.config.sink_size)
             allowed = allowed[None, None] | (sinks[:, None, None, :] & allowed.new_ones(length, length).tril())
             written = real & ~sinks  # sinks reach the output only through softmax
-        y_window = softmax_attention(q_rope, k_rope, v, attention_mask, allowed)  # [B, H, T, D]
+        sink = self.new("attn_sink") if self.config.attn_sink else None
+        y_window = softmax_attention(q_rope, k_rope, v, attention_mask, allowed, sink)  # [B, H, T, D]
 
         y_linear = self.linear_attention(hidden_states, *(x.transpose(1, 2) for x in (q, k, v)), written)
         y_linear = y_linear.transpose(1, 2).float()  # [B, H, T, D]
@@ -545,6 +587,9 @@ class GDN2HybridAttention(nn.Module):
             y_window = gate.transpose(1, 2)[..., None] * y_window
         if self.summed:
             y_pred = y_window + y_linear
+        elif self.config.blend_gate:
+            gate = self.new("blend_gate")(hidden_states).float().sigmoid().transpose(1, 2)[..., None]  # [B, H, T, 1]
+            y_pred = gate * y_linear + (1 - gate) * y_window
         else:
             mix = self.new("mix").float().sigmoid()[None, :, None, None]
             y_pred = mix * y_window + (1 - mix) * y_linear
