@@ -516,6 +516,19 @@ class KeyPreconditioning(unittest.TestCase):
                 torch.testing.assert_close(out[written], expected[written], atol=1e-4, rtol=1e-4)
                 torch.testing.assert_close(out[~written], k[~written])  # untouched, zeroed later
 
+    def test_subspace_iteration_matches_eigh_above_32_dims(self):
+        from lolcats_gdn2.modeling import top_eigenvectors
+        torch.manual_seed(8)
+        rotation = torch.linalg.qr(torch.randn(6, 64, 64))[0]
+        x = (torch.randn(6, 300, 64) * torch.arange(1, 65.0) ** -1.0) @ rotation.mT
+        covariance = (x.mT @ x / 300).view(2, 3, 64, 64)
+        values, vectors = top_eigenvectors(covariance, 4)
+        exact_values, exact = torch.linalg.eigh(covariance.double())
+        exact_values, exact = exact_values.flip(-1)[..., :4].float(), exact.flip(-1)[..., :4].float()
+        self.assertEqual(vectors.shape, (2, 3, 64, 4))
+        torch.testing.assert_close(values, exact_values, atol=1e-6, rtol=1e-4)
+        torch.testing.assert_close(vectors @ vectors.mT, exact @ exact.mT, atol=1e-4, rtol=0)
+
     def test_rank_zero_is_centering_only_and_first_chunk_is_not_projected(self):
         torch.manual_seed(7)
         k = torch.randn(1, 10, 2, 8) + 1.0
@@ -690,7 +703,7 @@ class SinkAndBlend(unittest.TestCase):
                                     ablate_gdn2=ablate_gdn2)
         layer = hybrid.model.layers[0].self_attn
         torch.manual_seed(11)
-        with torch.no_grad():  # a gate that varies per token and head, and a different sink per head
+        with torch.no_grad():
             layer.new("blend_gate").weight.normal_(std=0.3)
             if attn_sink:
                 layer.new("attn_sink").copy_(torch.tensor([-2.0, 0.0, 1.0, 3.0]))
@@ -704,8 +717,8 @@ class SinkAndBlend(unittest.TestCase):
             k = repeat_kv(layer.k_proj(hidden).view(2, length, -1, dim).transpose(1, 2), layer.num_key_value_groups)
             v = repeat_kv(layer.v_proj(hidden).view(2, length, -1, dim).transpose(1, 2), layer.num_key_value_groups)
             q_rope, k_rope = apply_rotary_pos_emb(q.transpose(1, 2), k, cos, sin)
-            gate = torch.sigmoid(hidden @ layer.new("blend_gate").weight.T + layer.new("blend_gate").bias)  # [B, T, H]
-            memory = classic_branch(kind, layer, hidden, q, k.transpose(1, 2), v.transpose(1, 2))  # [B, T, H, D]
+            gate = torch.sigmoid(hidden @ layer.new("blend_gate").weight.T + layer.new("blend_gate").bias)
+            memory = classic_branch(kind, layer, hidden, q, k.transpose(1, 2), v.transpose(1, 2))
             expected = torch.zeros_like(y_pred)
             for t in range(length):
                 visible = list(range(max(0, t - self.WINDOW + 1), t + 1))
@@ -729,11 +742,11 @@ class SinkAndBlend(unittest.TestCase):
         from lolcats_gdn2.modeling import softmax_attention
         torch.manual_seed(12)
         q, k, v = (torch.randn(1, 2, 6, 4) for _ in range(3))
-        plain = softmax_attention(q, k, torch.eye(6).expand(1, 2, 6, 6), None)  # v = I: the weights themselves
+        plain = softmax_attention(q, k, torch.eye(6).expand(1, 2, 6, 6), None)
         sunk = softmax_attention(q, k, torch.eye(6).expand(1, 2, 6, 6), None, sink=torch.tensor([0.0, -50.0]))
         torch.testing.assert_close(plain.sum(-1), torch.ones(1, 2, 6))
         self.assertTrue((sunk[:, 0].sum(-1) < 1 - 1e-3).all())
-        torch.testing.assert_close(sunk[:, 1], plain[:, 1])  # a very negative sink is plain softmax
+        torch.testing.assert_close(sunk[:, 1], plain[:, 1])
         _, hybrid, _, _ = tiny_pair(window=4, use_sinks=True, sink_size=2, attn_sink=True)
         names = [name for name, _ in hybrid.named_parameters()]
         self.assertTrue(any("attn_sink" in name for name in names) and not any("_mix" in name for name in names))

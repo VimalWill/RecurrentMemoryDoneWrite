@@ -1,127 +1,24 @@
-"""Llama with LoLCATs-style hybrid attention whose linear part is GDN-2, GDN or GLA.
+"""Llama/Qwen3 with LoLCATs-style hybrid attention: sliding-window softmax (SWA, last W = 64
+tokens, with RoPE) plus a linear memory on the same q/k/v without RoPE.
 
-Each attention layer keeps Llama's q/k/v/o projections and replaces softmax
-attention with
+Memory (linear_attn), q and k L2-normalized:
+  gdn2  S_t = Diag(exp g_t) S_{t-1};  S_t += k_t (w_t * v_t - S_t^T (b_t * k_t))^T;  o_t = S_t^T q_t / sqrt(d)
+  gdn   GDN-2 with g, b = w = beta one scalar per head (fla's chunk_gated_delta_rule)
+  gla   S_t = Diag(a_t) S_{t-1} + k_t v_t^T, softmax feature map on q, k (Liger's GLA)
 
-    y = m * SWA_W(q_rope, k_rope, v) + (1 - m) * LIN(q, k, v)
+Layouts:
+  default     y = m * SWA + (1 - m) * mem,  m = sigmoid(learned logit per head)
+  use_sinks   y = softmax over {first s tokens, last W} + read of S_{s : t-W}  (arXiv 2607.07706, Eq. 14)
+  swa_gate    y = sigmoid(W x + c) * SWA + read of S_{: t-W}
+  blend_gate  y = g * read of S_{: t} + (1 - g) * SWA,  g = sigmoid(W x + c) per head
+  attn_sink   adds a learned logit per head to the SWA denominator (any layout)
+  key_precond memory keys k_hat ∝ (I - U_r diag(alpha) U_r^T)(k - k*): k* the causal mean of
+              earlier keys, U_r the top-r covariance eigenvectors of earlier chunks (detached)
 
-LIN is chosen by config.linear_attn; all three run on the same projections without
-RoPE (as in Liger's GLA branch), and the rest of this docstring holds for each:
-
-  gdn2  GDN-2, described below (the default; the package is named after it)
-  gdn   Gated DeltaNet (fla's chunk_gated_delta_rule): one decay and one beta per head,
-            S_t = a_t (I - beta_t k_t k_t^T) S_{t-1} + beta_t k_t v_t^T,  o_t = S_t^T q_t / sqrt(d)
-        q, k L2-normalized; a_t = exp(-exp(A_log) softplus(a_proj x_t + dt_bias)),
-        beta_t = sigmoid(b_proj x_t). This is GDN-2 with the decay, erase and write gates
-        each one scalar per head (b = w = beta).
-  gla   Gated linear attention (fla's chunk_gla): a per-channel decay, no erase,
-            S_t = Diag(a_t) S_{t-1} + k_t v_t^T,  o_t = S_t^T q_t
-        with log a_t = logsigmoid(gk_proj x_t) / 16 (gk_proj low rank, 16, as in GLA) and
-        q, k passed through a softmax over the head dimension with scale 1, Liger's GLA
-        feature map, which keeps the unnormalized sum bounded.
-
-The GDN-2 branch:
-
-  SWA_W   softmax over the last W tokens (default 64), with RoPE, as in LoLCATs
-          and Liger.
-  GDN2    the GDN-2 recurrence on the same projections without RoPE (as in
-          Liger's GLA branch), q and k L2-normalized:
-              S_t = Diag(exp g_t) S_{t-1}
-              S_t = S_t + k_t (w_t * v_t - S_t^T (b_t * k_t))^T
-              o_t = S_t^T q_t / sqrt(d)
-          g (decay, per key channel), b (erase, key axis) and w (write, value
-          axis) come from new low-rank projections of the layer input.
-  m       per-head mix, sigmoid of a learned logit (starts at 0.5, Liger's fixed
-          mix).
-
-LoLCATs mixes the two branches inside one softmax normalizer. That needs the
-linear branch to be a positive weighting of values with a running key sum; a
-delta rule has neither, so the outputs are mixed instead.
-
-With use_sinks=True the layer follows Kuzina et al., "The Key to Going Linear"
-(arXiv 2607.07706, Sec. 4, Eq. 14), where every token reaches the output through
-exactly one path:
-
-    y_t = GDN2 read of S_{s : t-W} by q_t  +  softmax over {first s tokens, last W tokens}
-
-  sinks   the first s real tokens of the sequence (default 8), kept under exact
-          softmax; with left padding these are the first unpadded tokens
-  window  the last W tokens including t (the paper uses W = 56, so s + W = 64)
-  GDN2    writes only tokens after the sinks, and query t reads the state as it
-          was at t - W, so the window's tokens are not counted twice
-  sum     the two branches are added; there is no mix parameter
-
-Evaluation-time ablations (config flags, default off; they change no parameters, so a
-trained checkpoint loads with them, e.g. from_pretrained(path, ablate_gdn2=True)):
-
-  ablate_sinks  the sink tokens leave the softmax and are written to GDN-2 like any
-                other token (sink layout only)
-  ablate_gdn2   the GDN-2 branch's output is dropped: softmax over the sinks (if any)
-                and the window only
-
-New parameters all have names starting with "<linear_attn>_" (gdn2_, gdn_ or gla_);
-ablate_gdn2 drops whichever linear branch is used. They are trained in stage 1
-(attention transfer): with output_attentions=True each layer returns
-(y_softmax, y_hybrid) per head before o_proj, and the trainer minimizes their MSE.
-As in LoLCATs, the layer then passes y_softmax (the teacher's output) forward, so each
-layer is trained on the teacher's hidden states; the model's output is the teacher's.
-
-Gated window (swa_gate=True), a sink-free variant of the summed layout:
-
-    y_t = sigmoid(W x_t + c) * SWA_W(t)  +  read of S_{: t-W} by q_t
-
-  the window keeps all W tokens (no sinks), the memory writes every real token and
-  query t reads the state as it was at t - W (as with sinks), the branches are added
-  (no mix), and a headwise gate from the layer input scales the window output down
-  (Qiu et al. style). W starts at 0 and c at swa_gate_init = 3 (gate ≈ 0.95), so
-  training starts near a plain sum. The gate can lower the window but not raise the
-  memory; evaluate with ablate_gdn2 to see whether the memory is used. With
-  use_sinks=True as well, the gate scales the sinks + window softmax.
-
-Attention sink (attn_sink=True), usable with any layout: a learned logit s_h per head
-joins the window softmax's denominator only, as a key whose value is zero:
-
-    SWA_W(t) = sum_j exp(l_tj) v_j / (sum_j exp(l_tj) + exp(s_h))
-
-  so a head can put less than all of its weight on the window. s_h starts at
-  attn_sink_init = 0 (softmax off by one). With use_sinks=True the sink tokens stay in
-  the softmax and the learned sink is added on top.
-
-Blend gate (blend_gate=True), in place of the fixed mix; not with use_sinks or swa_gate:
-
-    y_t = g_t * read of S_{: t} by q_t  +  (1 - g_t) * SWA_W(t),   g_t = sigmoid(W x_t + c)
-
-  g is headwise, from the layer input. As in the mix layout the memory writes every
-  real token and is read at t. W starts at 0 and c at blend_gate_init = 0 (g = 0.5,
-  like mix_init = 0). With attn_sink=True this is o = g o_mem + (1 - g) o_swa+sink.
-
-Key preconditioning (key_precond=True; gdn2 and gdn only). The delta-rule branch is
-given corrected keys in place of k, in both its prediction and its write; the
-recurrence and kernel are unchanged:
-
-    k_hat_t ∝ (I - U_r diag(alpha) U_r^T) (k_t - k*_t)
-
-  k_t      the key, normalized to unit length
-  k*_t     causal mean of the earlier written unit keys (k*_t = 0 with none); with
-           gradients
-  U_r      top-r eigenvectors (r = key_precond_rank) of the centered covariance of the
-           written unit keys in all completed chunks before t's chunk (chunks of
-           key_precond_chunk written tokens; the first chunk gets U_r = 0); detached
-  alpha    sigmoid of a learned logit per head and direction; the logit starts at 0
-           (alpha = 0.5, key_precond_alpha_init), as in the method
-Only written tokens (not padding, not sinks) enter k*, U_r and the chunk count, so
-padding and sinks change nothing. Softmax attention is unchanged by a shared shift of
-the keys (q.k* is the same for every key); the delta-rule memory is not, and stores it.
-key_precond_rank = 0 gives centering only.
-
-Base models: Llama, and Qwen3 dense models (e.g. Qwen3-8B) with qk_norm=True. Qwen3
-is Llama plus an RMSNorm over each head of q and k, applied before RoPE
-(q_norm / k_norm, loaded from the checkpoint and frozen like q/k/v); both branches use
-the normalized q and k, as the base model does. Qwen3's sliding-window layers are not
-supported (Qwen3-8B has none).
-
-Written for transformers 4.46 (the version Liger pins). Training and full-sequence
-evaluation only: incremental decoding with a cache is not implemented.
+New parameters are named "<linear_attn>_*" and train in stage 1 (attention transfer): with
+output_attentions=True each layer returns (y_softmax, y_hybrid) and passes the teacher's
+y_softmax forward. ablate_sinks / ablate_gdn2 are eval-only flags. Written for transformers
+4.46; full sequences only (no incremental decoding).
 """
 from __future__ import annotations
 
@@ -143,9 +40,9 @@ from transformers.models.llama.modeling_llama import (
 
 
 LINEAR_ATTNS = ("gdn2", "gdn", "gla")
-GLA_GATE_RANK = 16  # GLA's low-rank gate width
-GLA_GATE_NORMALIZER = 16  # GLA's log-decay divisor
-TOP_EIGEN_ITERATIONS = 16  # subspace iterations for the key covariance's top directions
+GLA_GATE_RANK = 16
+GLA_GATE_NORMALIZER = 16
+TOP_EIGEN_ITERATIONS = 16
 
 
 class LolcatsGDN2Config(LlamaConfig):
@@ -163,29 +60,29 @@ class LolcatsGDN2Config(LlamaConfig):
             raise ValueError("window_size and sink_size must be positive")
         if linear_attn not in LINEAR_ATTNS:
             raise ValueError(f"linear_attn must be one of {LINEAR_ATTNS}, got {linear_attn!r}")
-        self.linear_attn = linear_attn  # linear branch: gdn2, gdn or gla
+        self.linear_attn = linear_attn
         self.window_size = window_size
-        self.use_sinks = use_sinks  # paper layout: sinks + window under softmax, GDN-2 on the rest, summed
+        self.use_sinks = use_sinks
         self.sink_size = sink_size
         self.gate_rank = gate_rank  # rank of the gate projections; None means head_dim
         self.mix_init = mix_init  # initial softmax-window share logit; 0 gives 0.5
-        self.allow_neg_eigval = allow_neg_eigval  # erase gate in [0, 2] instead of [0, 1]
-        self.ablate_sinks = ablate_sinks  # eval ablation: sinks become ordinary GDN-2 tokens
-        self.ablate_gdn2 = ablate_gdn2  # eval ablation: drop the linear branch's output (any linear_attn)
-        self.qk_norm = qk_norm  # Qwen3: RMSNorm over each head of q and k before RoPE
+        self.allow_neg_eigval = allow_neg_eigval
+        self.ablate_sinks = ablate_sinks
+        self.ablate_gdn2 = ablate_gdn2
+        self.qk_norm = qk_norm
         if key_precond and linear_attn == "gla":
             raise ValueError("key_precond is for the delta-rule branches (gdn2, gdn), not gla")
         if key_precond_rank < 0 or key_precond_chunk < 1 or not 0 < key_precond_alpha_init < 1:
             raise ValueError("key_precond needs rank >= 0, chunk >= 1 and 0 < alpha_init < 1")
-        self.swa_gate = swa_gate  # headwise sigmoid gate on the window output; summed layout, no sinks needed
-        self.swa_gate_init = swa_gate_init  # gate bias at the start; sigmoid(3) ≈ 0.95
+        self.swa_gate = swa_gate
+        self.swa_gate_init = swa_gate_init
         if blend_gate and (use_sinks or swa_gate):
             raise ValueError("blend_gate replaces the mix; use_sinks and swa_gate add the branches instead")
-        self.attn_sink = attn_sink  # learned per-head logit in the window softmax's denominator
-        self.attn_sink_init = attn_sink_init  # its start; 0 gives softmax off by one
-        self.blend_gate = blend_gate  # y = g * memory + (1 - g) * window, g headwise from the input
-        self.blend_gate_init = blend_gate_init  # gate bias at the start; 0 gives g = 0.5
-        self.key_precond = key_precond  # delta-rule keys: centered, top-r directions suppressed
+        self.attn_sink = attn_sink
+        self.attn_sink_init = attn_sink_init
+        self.blend_gate = blend_gate
+        self.blend_gate_init = blend_gate_init
+        self.key_precond = key_precond
         self.key_precond_rank = key_precond_rank
         self.key_precond_chunk = key_precond_chunk
         self.key_precond_alpha_init = key_precond_alpha_init
@@ -250,20 +147,34 @@ def gla(q, k, v, g):
     return gdn2_reference(q, k, v, g, torch.zeros_like(q), torch.ones_like(v), 1.0).to(v.dtype)
 
 
-def orthonormalize(x):
-    """Orthonormal columns spanning those of x [..., K, p]: Gram-Schmidt, each column projected
-    twice (one fp32 pass loses orthogonality). Batched; torch.linalg.qr is not on the GPU."""
-    columns = []
-    for column in x.unbind(-1):
-        column = column[..., None]
-        column = column / column.norm(dim=-2, keepdim=True).clamp(min=1e-30)
-        if columns:
-            previous = torch.cat(columns, -1)
-            for _ in range(2):
-                column = column - previous @ (previous.mT @ column)
-                column = column / column.norm(dim=-2, keepdim=True).clamp(min=1e-30)
-        columns.append(column)
-    return torch.cat(columns, -1)
+def subspace_iteration(covariance, start, iterations: int):
+    """Eigenvalues [M, p] (ascending) and Ritz vectors [M, K, p] of covariance [M, K, K] in the
+    span of `iterations` + 1 orthonormalized products with start [K, p]. Orthonormalization is
+    batched Gram-Schmidt, each column projected twice (one fp32 pass loses orthogonality);
+    torch.linalg.qr is not batched on the GPU."""
+    basis = covariance @ start
+    for step in range(iterations + 1):
+        if step:
+            basis = covariance @ basis
+        columns = []
+        for column in basis.unbind(-1):
+            column = column[..., None]
+            column = column / column.norm(dim=-2, keepdim=True).clamp(min=1e-30)
+            if columns:
+                previous = torch.cat(columns, -1)
+                for _ in range(2):
+                    column = column - previous @ (previous.mT @ column)
+                    column = column / column.norm(dim=-2, keepdim=True).clamp(min=1e-30)
+            columns.append(column)
+        basis = torch.cat(columns, -1)
+    projected = basis.mT @ covariance @ basis
+    values, vectors = torch.linalg.eigh((projected + projected.mT) / 2)
+    return values, basis @ vectors
+
+
+# Eager, the iteration is ~2000 tiny kernels per call, so launches dominate. Compiled once per
+# (K, p, iterations); the batch size M is dynamic, so sequence lengths do not recompile.
+compiled_subspace_iteration = torch.compile(subspace_iteration, dynamic=True)
 
 
 def top_eigenvectors(covariance, rank: int, iterations: int = TOP_EIGEN_ITERATIONS):
@@ -272,19 +183,19 @@ def top_eigenvectors(covariance, rank: int, iterations: int = TOP_EIGEN_ITERATIO
 
     torch 2.7 batches eigh on the GPU only up to 32 x 32 and solves larger matrices one call at
     a time (480 per layer for 1024 tokens of Llama-3.1-8B). Larger ones therefore use subspace
-    iteration on 2 * rank directions from a fixed start, then eigh of the small projected matrix."""
+    iteration on 2 * rank directions from a fixed start, then eigh of the small projected matrix,
+    compiled on CUDA."""
     dim, width = covariance.shape[-1], 2 * rank
     if dim <= 32 or width > 32:
         values, vectors = torch.linalg.eigh(covariance)
     else:
-        generator = torch.Generator(device=covariance.device).manual_seed(0)  # global RNG untouched
+        generator = torch.Generator(device=covariance.device).manual_seed(0)
         start = torch.randn(dim, width, device=covariance.device, dtype=covariance.dtype, generator=generator)
-        basis = orthonormalize(covariance @ start)
-        for _ in range(iterations):
-            basis = orthonormalize(covariance @ basis)
-        projected = basis.mT @ covariance @ basis
-        values, vectors = torch.linalg.eigh((projected + projected.mT) / 2)
-        vectors = basis @ vectors
+        flat = covariance.reshape(-1, dim, dim)
+        compiled = covariance.is_cuda and flat.shape[0] > 1  # sizes 0 and 1 would each recompile
+        values, vectors = (compiled_subspace_iteration if compiled else subspace_iteration)(flat, start, iterations)
+        values = values.view(*covariance.shape[:-2], width)
+        vectors = vectors.view(*covariance.shape[:-2], dim, width)
     return values.flip(-1)[..., :rank], vectors.flip(-1)[..., :rank]
 
 
@@ -299,17 +210,17 @@ def causal_key_basis(keys, written, chunk: int, rank: int):
     chunk c is the contiguous block [c*C, (c+1)*C) and every chunk's moments come from one
     batched matmul over keys reshaped to [B, N, C, H, K]."""
     batch, length, heads, dim = keys.shape
-    before = written.long().cumsum(1) - written.long()  # written tokens before t
-    token_chunk = before // chunk  # [B, T]
+    before = written.long().cumsum(1) - written.long()
+    token_chunk = before // chunk
     chunks = -(-length // chunk)
-    order = torch.sort((~written).to(torch.uint8), dim=1, stable=True).indices  # written first
+    order = torch.sort((~written).to(torch.uint8), dim=1, stable=True).indices
     member = written.gather(1, order).to(keys.dtype)
     compact = keys.gather(1, order[:, :, None, None].expand_as(keys)) * member[:, :, None, None]
     padding = chunks * chunk - length
     compact = F.pad(compact, (0, 0, 0, 0, 0, padding)).view(batch, chunks, chunk, heads, dim)
-    count = F.pad(member, (0, padding)).view(batch, chunks, chunk).sum(2)  # [B, N]
-    first = compact.sum(2)  # [B, N, H, K]
-    second = torch.einsum("bnchk,bnchl->bnhkl", compact, compact)  # [B, N, H, K, K]
+    count = F.pad(member, (0, padding)).view(batch, chunks, chunk).sum(2)
+    first = compact.sum(2)
+    second = torch.einsum("bnchk,bnchl->bnhkl", compact, compact)
     # statistics of chunks 0..c-1, for chunks c = 1..N-1 (chunk 0 has none)
     count, first, second = (x.cumsum(1)[:, :-1] for x in (count, first, second))
     n = count[:, :, None, None].clamp(min=1)
@@ -317,7 +228,7 @@ def causal_key_basis(keys, written, chunk: int, rank: int):
     covariance = second / n[..., None] - mean[..., :, None] * mean[..., None, :]
     values, vectors = top_eigenvectors(covariance, rank)
     supported = (values > values[..., :1].clamp(min=1e-12) * 1e-6) & (count[:, :, None, None] >= 2)
-    basis = vectors * supported[..., None, :]  # [B, N-1, H, K, rank]
+    basis = vectors * supported[..., None, :]
     basis = F.pad(basis, (0, 0, 0, 0, 0, 0, 1, 0))  # dim 1 (chunks): zero basis for chunk 0
     return basis[torch.arange(batch, device=keys.device)[:, None], token_chunk]
 
@@ -406,43 +317,40 @@ class GDN2HybridAttention(nn.Module):
         rank = config.gate_rank or self.head_dim
         width = self.num_heads * self.head_dim
 
-        # Llama's projections, loaded from the base checkpoint under the same names.
         self.q_proj = nn.Linear(self.hidden_size, width, bias=config.attention_bias)
         self.k_proj = nn.Linear(self.hidden_size, self.num_key_value_heads * self.head_dim, bias=config.attention_bias)
         self.v_proj = nn.Linear(self.hidden_size, self.num_key_value_heads * self.head_dim, bias=config.attention_bias)
         self.o_proj = nn.Linear(width, self.hidden_size, bias=config.attention_bias)
         self.rotary_emb = LlamaRotaryEmbedding(config=config)
-        if config.qk_norm:  # Qwen3's q_norm / k_norm, same names as in its checkpoint
+        if config.qk_norm:
             self.q_norm = LlamaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
             self.k_norm = LlamaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
 
-        # New parameters of the linear branch, named "<linear_attn>_<name>".
         self.kind = config.linear_attn
         heads, hidden = self.num_heads, self.hidden_size
 
         def low_rank(width_out, rank_, bias):
             return nn.Sequential(nn.Linear(hidden, rank_, bias=False), nn.Linear(rank_, width_out, bias=bias))
 
-        if self.kind == "gdn2":  # low-rank gate projections, one value per query-head channel
+        if self.kind == "gdn2":
             projections = {"f_proj": low_rank(width, rank, False), "b_proj": low_rank(width, rank, True),
                            "w_proj": low_rank(width, rank, True)}
             vectors = {"A_log": heads, "dt_bias": width}
-        elif self.kind == "gdn":  # one decay and one beta per head, as in Gated DeltaNet
+        elif self.kind == "gdn":
             projections = {"a_proj": nn.Linear(hidden, heads, bias=False), "b_proj": nn.Linear(hidden, heads, bias=False)}
             vectors = {"A_log": heads, "dt_bias": heads}
-        else:  # gla: per-channel decay from a rank-16 projection, as in GLA
+        else:
             projections = {"gk_proj": low_rank(width, GLA_GATE_RANK, True)}
             vectors = {}
-        # The summed layouts (sinks, gated window) add the branches, so they have no mix.
         self.summed = config.use_sinks or config.swa_gate
         if not self.summed and not config.blend_gate:
             vectors["mix"] = heads
         if config.attn_sink:
             vectors["attn_sink"] = heads
-        if config.blend_gate:  # headwise memory share, initialized in reset_new_parameters
+        if config.blend_gate:
             setattr(self, f"{self.kind}_blend_gate", nn.Linear(hidden, heads, bias=True))
             self.new("blend_gate")._lolcats_new = True
-        if config.swa_gate:  # headwise gate on the window output, initialized in reset_new_parameters
+        if config.swa_gate:
             setattr(self, f"{self.kind}_swa_gate", nn.Linear(hidden, heads, bias=True))
             self.new("swa_gate")._lolcats_new = True
         for name, module in projections.items():
@@ -489,12 +397,12 @@ class GDN2HybridAttention(nn.Module):
             self.new("precond_logit").fill_(math.log(alpha / (1 - alpha)))
         if "mix" in self.new_vectors:
             self.new("mix").fill_(self.config.mix_init)
-        if self.config.swa_gate:  # zero weight, bias swa_gate_init: the same gate for every token at the start
+        if self.config.swa_gate:
             nn.init.zeros_(self.new("swa_gate").weight)
             nn.init.constant_(self.new("swa_gate").bias, self.config.swa_gate_init)
         if "attn_sink" in self.new_vectors:
             self.new("attn_sink").fill_(self.config.attn_sink_init)
-        if self.config.blend_gate:  # zero weight, bias blend_gate_init: the same g for every token at the start
+        if self.config.blend_gate:
             nn.init.zeros_(self.new("blend_gate").weight)
             nn.init.constant_(self.new("blend_gate").bias, self.config.blend_gate_init)
 
@@ -556,7 +464,7 @@ class GDN2HybridAttention(nn.Module):
         if self.config.qk_norm:
             q, k = self.q_norm(q), self.k_norm(k)
         v = self.v_proj(hidden_states).view(batch, length, self.num_key_value_heads, self.head_dim)
-        k, v = (repeat_kv(x.transpose(1, 2), self.num_key_value_groups) for x in (k, v))  # [B, H, T, D]
+        k, v = (repeat_kv(x.transpose(1, 2), self.num_key_value_groups) for x in (k, v))
         q = q.transpose(1, 2)
 
         if position_embeddings is None:
@@ -567,28 +475,28 @@ class GDN2HybridAttention(nn.Module):
         q_rope, k_rope = apply_rotary_pos_emb(q, k, cos, sin)
 
         # Padding (from the additive mask's last row) must not be written to the state.
-        real = real_tokens(attention_mask, batch, length, hidden_states.device)  # [B, T]
-        allowed = window_mask(length, self.window_size, hidden_states.device)  # [T, T]
+        real = real_tokens(attention_mask, batch, length, hidden_states.device)
+        allowed = window_mask(length, self.window_size, hidden_states.device)
         written = real
         if self.config.use_sinks and not self.config.ablate_sinks:
             sinks = sink_tokens(real, self.config.sink_size)
             allowed = allowed[None, None] | (sinks[:, None, None, :] & allowed.new_ones(length, length).tril())
             written = real & ~sinks  # sinks reach the output only through softmax
         sink = self.new("attn_sink") if self.config.attn_sink else None
-        y_window = softmax_attention(q_rope, k_rope, v, attention_mask, allowed, sink)  # [B, H, T, D]
+        y_window = softmax_attention(q_rope, k_rope, v, attention_mask, allowed, sink)
 
         y_linear = self.linear_attention(hidden_states, *(x.transpose(1, 2) for x in (q, k, v)), written)
-        y_linear = y_linear.transpose(1, 2).float()  # [B, H, T, D]
+        y_linear = y_linear.transpose(1, 2).float()
 
         if self.config.ablate_gdn2:
             y_linear = torch.zeros_like(y_linear)
         if self.config.swa_gate:
-            gate = self.new("swa_gate")(hidden_states).float().sigmoid()  # [B, T, H]
+            gate = self.new("swa_gate")(hidden_states).float().sigmoid()
             y_window = gate.transpose(1, 2)[..., None] * y_window
         if self.summed:
             y_pred = y_window + y_linear
         elif self.config.blend_gate:
-            gate = self.new("blend_gate")(hidden_states).float().sigmoid().transpose(1, 2)[..., None]  # [B, H, T, 1]
+            gate = self.new("blend_gate")(hidden_states).float().sigmoid().transpose(1, 2)[..., None]
             y_pred = gate * y_linear + (1 - gate) * y_window
         else:
             mix = self.new("mix").float().sigmoid()[None, :, None, None]
