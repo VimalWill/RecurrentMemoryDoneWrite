@@ -147,11 +147,11 @@ def gla(q, k, v, g):
     return gdn2_reference(q, k, v, g, torch.zeros_like(q), torch.ones_like(v), 1.0).to(v.dtype)
 
 
-def subspace_iteration(covariance, start, iterations: int):
-    """Eigenvalues [M, p] (ascending) and Ritz vectors [M, K, p] of covariance [M, K, K] in the
-    span of `iterations` + 1 orthonormalized products with start [K, p]. Orthonormalization is
-    batched Gram-Schmidt, each column projected twice (one fp32 pass loses orthogonality);
-    torch.linalg.qr is not batched on the GPU."""
+def orthonormal_basis(covariance, start, iterations: int):
+    """Orthonormal basis [M, K, p] after `iterations` + 1 orthonormalized products of covariance
+    [M, K, K] with start [K, p]. Orthonormalization is batched Gram-Schmidt, each column
+    projected twice (one fp32 pass loses orthogonality); torch.linalg.qr is not batched on the
+    GPU. Matmuls and elementwise ops only, so it can be captured as a CUDA graph."""
     basis = covariance @ start
     for step in range(iterations + 1):
         if step:
@@ -167,6 +167,13 @@ def subspace_iteration(covariance, start, iterations: int):
                     column = column / column.norm(dim=-2, keepdim=True).clamp(min=1e-30)
             columns.append(column)
         basis = torch.cat(columns, -1)
+    return basis
+
+
+def subspace_iteration(covariance, start, iterations: int, basis_fn=orthonormal_basis):
+    """Eigenvalues [M, p] (ascending) and Ritz vectors [M, K, p] of covariance [M, K, K] in the
+    span of basis_fn(covariance, start, iterations): eigh of the small projected matrix."""
+    basis = basis_fn(covariance, start, iterations)
     projected = basis.mT @ covariance @ basis
     values, vectors = torch.linalg.eigh((projected + projected.mT) / 2)
     return values, basis @ vectors
@@ -174,7 +181,16 @@ def subspace_iteration(covariance, start, iterations: int):
 
 # Eager, the iteration is ~2000 tiny kernels per call, so launches dominate. Compiled once per
 # (K, p, iterations); the batch size M is dynamic, so sequence lengths do not recompile.
-compiled_subspace_iteration = torch.compile(subspace_iteration, dynamic=True)
+# reduce-overhead also replays the compiled kernels as a CUDA graph (one recording per distinct
+# M). eigh cannot be captured (cuSOLVER checks its result on the host: "operation not permitted
+# when stream is capturing"), so only the iteration is compiled and the small eigh runs eagerly.
+# The graph's output lives in its memory pool until the next call; subspace_iteration uses it
+# right away (basis @ vectors is a new tensor), before the next layer calls this again.
+compiled_orthonormal_basis = torch.compile(orthonormal_basis, dynamic=True, mode="reduce-overhead")
+
+
+def compiled_subspace_iteration(covariance, start, iterations: int):
+    return subspace_iteration(covariance, start, iterations, compiled_orthonormal_basis)
 
 
 def top_eigenvectors(covariance, rank: int, iterations: int = TOP_EIGEN_ITERATIONS):
@@ -496,7 +512,8 @@ class GDN2HybridAttention(nn.Module):
         if self.config.ablate_gdn2:
             y_linear = torch.zeros_like(y_linear)
         if self.config.swa_gate:
-            gate = self.new("swa_gate")(hidden_states).float().sigmoid()
+            swa_gate = self.new("swa_gate")  # fp32 when trained in stage 2, else the model's dtype
+            gate = swa_gate(hidden_states.to(swa_gate.weight.dtype)).float().sigmoid()
             y_window = gate.transpose(1, 2)[..., None] * y_window
         if self.summed:
             y_pred = y_window + y_linear

@@ -22,12 +22,15 @@ Hybrid layout (--attn gdn2, gdn or gla):
             --sink-size and --window change the 8 and 56.
   --swa-gate  window output scaled by a headwise sigmoid gate of the layer input (starts
             ≈ 0.95), added to the memory, which reads S_{t-W}; no mix. Without --sinks the
-            window keeps all 64 tokens. Trained in stage 1, frozen in stage 2.
+            window keeps all 64 tokens. Trained in stage 1, frozen in stage 2 unless --train-gate.
   --attn-sink  a learned logit per head in the window softmax's denominator (a key with a
             zero value; starts at 0), with any layout. Trained in stage 1, frozen in stage 2.
   --blend-gate  y = g * memory + (1 - g) * window with g = sigmoid(W x + c) headwise (starts
             at 0.5) in place of the fixed mix; not with --sinks or --swa-gate. With
             --attn-sink: o = g o_mem + (1 - g) o_swa+sink. Trained in stage 1, frozen in stage 2.
+  --train-gate  (stage_2 with --swa-gate) keep training the window gate next to the LoRA, in
+            fp32 (at lr 1e-4 most bf16 updates round to nothing). The gate is saved inside the
+            LoRA adapter, and the run goes to <config name>-gate/.
   --key-precond   (gdn2, gdn) delta-rule keys k_hat ∝ (I - U_r diag(alpha) U_r^T)(k - k*):
             causally centered, top-r covariance directions suppressed by a learned
             alpha (starts at 0.5). --precond-rank (default 4, as in the MQAR runs; 0 = centering only) and
@@ -111,8 +114,9 @@ def load_model(attn: str, base: str, layout: dict | None = None):
     return AutoModelForCausalLM.from_pretrained(base, torch_dtype=torch.bfloat16, device_map="cuda")
 
 
-def select_trainable(model, attn: str, config):
-    """Liger's parameter selection; stage 1 trains only the new attention parameters."""
+def select_trainable(model, attn: str, config, train_gate: bool = False):
+    """Liger's parameter selection; stage 1 trains only the new attention parameters.
+    train_gate: stage 2 also trains the window gate, continuing from its stage-1 values."""
     from peft import LoraConfig, TaskType, get_peft_model
 
     train = config.train
@@ -134,8 +138,18 @@ def select_trainable(model, attn: str, config):
         targets.append("self_attn.v_proj")
     if train.get("train_o") and train.get("train_o_lora"):
         targets.append("self_attn.o_proj")
+    if train_gate and not targets:
+        raise ValueError("train_gate needs a LoRA stage: the gate is saved in the adapter")
     if targets:
-        model = get_peft_model(model, peft_config=LoraConfig(task_type=TaskType.CAUSAL_LM, r=8, target_modules=targets))
+        # modules_to_save trains a copy of the gate and stores it in the adapter checkpoint,
+        # so loading the adapter (lm-eval's peft=) restores the trained gate too.
+        gate = f"{attn}_swa_gate"
+        model = get_peft_model(model, peft_config=LoraConfig(
+            task_type=TaskType.CAUSAL_LM, r=8, target_modules=targets, modules_to_save=[gate] if train_gate else None))
+        if train_gate:
+            for name, module in model.named_modules():
+                if name.endswith(f".{gate}"):
+                    module.modules_to_save.float()
     return model
 
 
@@ -165,7 +179,7 @@ def keep_best_only(trainer_class):
 
 
 def train(config, attn: str, cache_dir: str, layout: dict | None = None,
-          max_steps: int = -1, eval_steps: int = 200) -> None:
+          max_steps: int = -1, eval_steps: int = 200, train_gate: bool = False) -> None:
     import contextlib
 
     import torch
@@ -177,7 +191,7 @@ def train(config, attn: str, cache_dir: str, layout: dict | None = None,
     torch.autograd.set_detect_anomaly = lambda *args, **kwargs: contextlib.nullcontext()
 
     base = config.model.pretrained_model_name_or_path
-    model = select_trainable(load_model(attn, base, layout), attn, config)
+    model = select_trainable(load_model(attn, base, layout), attn, config, train_gate)
     trainable = count_model_params(model, requires_grad=True)
     total = count_model_params(model, requires_grad=False)
     print(f"trainable params {trainable} of {total} ({trainable / total:.4%})")
@@ -244,6 +258,8 @@ def main() -> None:
                         help="hybrids: learned per-head sink logit in the window softmax's denominator")
     parser.add_argument("--blend-gate", action="store_true",
                         help="hybrids: y = g * memory + (1 - g) * window, g headwise from the input; replaces the mix")
+    parser.add_argument("--train-gate", action="store_true",
+                        help="stage_2 with --swa-gate: also train the window gate (fp32, saved in the adapter)")
     parser.add_argument("--key-precond", action="store_true",
                         help="gdn2/gdn: precondition the delta-rule keys (center + suppress top-r directions)")
     parser.add_argument("--precond-rank", type=int, default=4, help="--key-precond: r (0 = centering only)")
@@ -284,6 +300,8 @@ def main() -> None:
           or args.attn_sink or args.blend_gate):
         parser.error("--sinks, --window, --swa-gate, --attn-sink, --blend-gate, --key-precond and --model qwen3 "
                      "apply to --attn gdn2, gdn or gla only")
+    if args.train_gate and not (args.swa_gate and cfg.stem == "lolcats_ar"):
+        parser.error("--train-gate needs --cfg stage_2 and --swa-gate")
     if args.model != "llama3":
         variant = f"{args.model}-{variant}"
     output_dir = args.output_dir.resolve() / variant
@@ -331,9 +349,10 @@ def main() -> None:
     torch.backends.cudnn.deterministic = True
     config = OmegaConf.load(cfg)
     config.model.pretrained_model_name_or_path = str(base)
-    config.train.output_dir = str(output_dir / cfg.stem)
+    # Its own folder, so it never replaces the frozen-gate run's checkpoint.
+    config.train.output_dir = str(output_dir / (cfg.stem + ("-gate" if args.train_gate else "")))
     print(f"attention {variant}, config {cfg}\nstarting from {base}\nsaving to {config.train.output_dir}", flush=True)
-    train(config, args.attn, str(args.data_cache), layout, args.max_steps, args.eval_steps)
+    train(config, args.attn, str(args.data_cache), layout, args.max_steps, args.eval_steps, args.train_gate)
 
 
 if __name__ == "__main__":
