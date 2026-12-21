@@ -804,6 +804,37 @@ class SinkAndBlend(unittest.TestCase):
             torch.testing.assert_close(again(ids).logits, plain)
 
 
+@unittest.skipUnless(torch.cuda.is_available(), "needs CUDA and Triton")
+class FusedPreconditioning(unittest.TestCase):
+    """fused_kernel.py against precondition_keys' PyTorch path with exact eigh."""
+
+    def test_matches_pytorch_path_with_exact_eigh(self):
+        from unittest import mock
+
+        import lolcats_gdn2.modeling as modeling
+        from lolcats_gdn2.fused_kernel import precondition_keys_fused
+
+        def exact(covariance, rank, iterations=None):
+            values, vectors = torch.linalg.eigh(covariance.double())
+            return values.flip(-1)[..., :rank].float(), vectors.flip(-1)[..., :rank].float()
+
+        torch.manual_seed(13)
+        for dim, rank, chunk in ((64, 4, 32), (128, 4, 64)):
+            with self.subTest(dim=dim):
+                rotation = torch.linalg.qr(torch.randn(4, dim, dim))[0]
+                k = torch.einsum("bthk,hlk->bthl", torch.randn(2, 300, 4, dim) * torch.arange(1, dim + 1.0) ** -1.0,
+                                 rotation).cuda()
+                written = torch.rand(2, 300, device="cuda") > 0.1
+                written[1, :8] = False
+                alpha = torch.rand(4, rank, device="cuda", requires_grad=True)
+                fused = precondition_keys_fused(k.transpose(1, 2).contiguous().transpose(1, 2), written, alpha, chunk)
+                with mock.patch.object(modeling, "top_eigenvectors", exact):
+                    reference = modeling.precondition_keys(k.cpu(), written.cpu(), alpha.detach().cpu(), chunk)
+                torch.testing.assert_close(fused.cpu(), reference, atol=1e-4, rtol=1e-4)
+                fused.square().sum().backward()
+                self.assertTrue(torch.isfinite(alpha.grad).all() and alpha.grad.abs().sum() > 0)
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA and the GDN-2 Triton kernel")
 class KernelParity(unittest.TestCase):
     def test_kernel_matches_reference(self):

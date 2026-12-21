@@ -237,7 +237,12 @@ def precondition_keys(k, written, alpha, chunk: int):
     """k_hat ∝ (I - U diag(alpha) U^T)(unit(k) - k*), k [B, T, H, K], alpha [H, r] in (0, 1).
 
     k* is the mean of the earlier written unit keys (with gradients); U comes from
-    causal_key_basis (detached). Keys of tokens that are not written are returned as is."""
+    causal_key_basis (detached). Keys of tokens that are not written are returned as is.
+    On CUDA the forward pass is one Triton kernel (fused_kernel.py)."""
+    if k.is_cuda and alpha.shape[-1]:
+        from .fused_kernel import precondition_keys_fused, supported
+        if supported(k, alpha.shape[-1]):
+            return precondition_keys_fused(k, written, alpha, chunk)
     unit = l2norm(k.float())
     member = written[:, :, None, None].to(unit.dtype)
     previous = (unit * member).cumsum(1) - unit * member
